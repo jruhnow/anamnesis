@@ -29,12 +29,15 @@ Design*.
 | Memory upkeep | `services/runner/objectives.py` | 8 | Hourly: extract claims, keep only verbatim-quoted ones, daily-note section, claim rows (reinforce, supersede), staged and pinned MEMORY.md reconciliation; edits to lines without a claim id are held |
 | Relationships | same | 8 | Hourly: people and group pages and INDEX.md from claims |
 | Dreaming | same | 9 | 03:00–08:00 local: raw reflection, light derived (logged background read), synthesis with every bullet cited, capped at 1,500 words |
+| Jobs and workers | `plugins/muse-scheduler`, `services/runner/scheduler.py`, `/anamnesis/worker` | 7 | Job files in `workspace/cron.d/<bucket>/` (and goals' `crons/`); `cron_*` tools (list before add; changes archived and logged); each due run is a fresh `NAME-worker` session that must call `job_finish`; built-in 30-minute heartbeat skipped without a model call when HEARTBEAT.md is empty |
+| Outbox and handoffs | `services/runner/scheduler.py` | 6, 7 | `notify` becomes a section 6 envelope stored as a developer event in the main session; retries with backoff; the main agent replies or calls `nothing_to_do` |
+| Proactivity | same, plus `proactivity_read` / `proactivity_select` | 10 | Candidates → research worker → edition with notes → handoff; every item needs send or skip with a reason; stale items flagged; quiet hours and the daily cap from PROACTIVE_PREFERENCES.md |
 | First tools | `cli/anamnesis` (`CORE_TOOLS`) | 11 | File tools confined to the home folder, `web_fetch`, `web_search` (DuckDuckGo), `browser`; no `exec` until the sandbox |
 
 ## Not built yet
 
-Scheduler and workers (7), proactivity (10), connectors (11), sandbox and egress (12),
-goals bookkeeping and the later objectives (9), embeddings and reranking (8), Postgres (4),
+Hooks (11, waiting on the sandbox), connectors (11), sandbox and egress (12), goals
+bookkeeping and the later objectives (9), embeddings and reranking (8), Postgres (4),
 fidelity probes (14).
 
 ## Measured (stub model, Dec 6)

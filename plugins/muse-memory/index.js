@@ -164,6 +164,7 @@ export default definePluginEntry({
 
     api.on("agent_end", (event, hctx) => {
       try {
+        if (String((hctx && hctx.agentId) || "").endsWith("-worker")) return;  // workers' sessions aren't conversation
         const ws = wsOf(hctx);
         if (!ws || !fs.existsSync(path.join(path.dirname(ws), "agent.json"))) return;
         mirror(openStore(ws), (hctx && hctx.sessionKey) || "unknown", event.messages);

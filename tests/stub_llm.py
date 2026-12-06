@@ -129,6 +129,24 @@ def decide(messages, n):
             break
         tail.append(text_of(m.get("content")))
     txt = "\n".join(reversed(tail))
+    # In a handoff, the job's own text is context for the main agent, not a directive to it.
+    if "[BACKGROUND MESSAGE HANDOFF]" in txt:
+        txt = re.sub(r"<task_context>.*?</task_context>", "", txt, flags=re.S)
+    # A well-behaved model on the two proactivity steps (tests check the platform's side).
+    if last.get("role") != "tool" and "mode: proactivity" in txt and "[SCHEDULED JOB]" in txt and "[[" not in txt:
+        ids = re.findall(r'"id": "(p_[0-9a-f]{8})"', txt)
+        report = json.dumps({"items": [{"id": i, "still_true": True, "why": "checked"} for i in ids], "changes": ["drafted a reply"]})
+        return {"tool_calls": [{"id": "call_" + uuid.uuid4().hex[:12], "type": "function",
+                                "function": {"name": "job_finish", "arguments": json.dumps({"signal": "notify", "report": report})}}]}, 0.0
+    if last.get("role") != "tool" and "[PROACTIVITY HANDOFF]" in txt:
+        eid = re.search(r"edition_id: (e_[0-9a-f]{8})", txt).group(1)
+        calls = []
+        for m in re.finditer(r"^- (p_[0-9a-f]{8}) \[\w+\] .*$", txt, re.M):
+            stale = "STALE" in m.group(0)
+            calls.append({"id": "call_" + uuid.uuid4().hex[:12], "type": "function", "function": {"name": "proactivity_select", "arguments": json.dumps(
+                {"edition_id": eid, "item_id": m.group(1), "decision": "skip" if stale else "send",
+                 "reason": "past its relevant_until" if stale else "still useful today"})}})
+        return {"tool_calls": calls}, 0.0
     sleep = re.search(r"\[\[sleep:([0-9.]+)\]\]", txt)
     delay = float(sleep.group(1)) if sleep else 0.0
     m = re.search(r"\[\[tools?:(.+?)\]\]", txt, re.S)

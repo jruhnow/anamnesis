@@ -1,0 +1,8 @@
+{
+  "id": "muse-scheduler",
+  "name": "Anamnesis scheduler and proactivity",
+  "description": "Job files and their tools (cron_*), the worker's job_finish signal, and proactivity editions (proactivity_read, proactivity_select).",
+  "activation": { "onStartup": true },
+  "contracts": { "tools": ["cron_list", "cron_view", "cron_add", "cron_update", "cron_remove", "job_finish", "proactivity_read", "proactivity_select"] },
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+}
