@@ -7,19 +7,22 @@ keeping their personality, knowledge and behavior.
 Design: *Anamnesis: Build Design* (Claude doc). Proofs of concept and test harness:
 [jruhnow/anamnesis-experiments](https://github.com/jruhnow/anamnesis-experiments).
 
-## What works today (core slice)
+## What works today
 
 - `anamnesis new` creates an agent from our template; it introduces itself on first start.
 - `anamnesis import` migrates a Muse export (home folder plus optional database tables);
   the agent wakes with a briefing about the move and where it left off.
-- Each agent runs as its own OpenClaw gateway plus a small model proxy, with OpenClaw's
-  web chat. The system prompt follows Muse's call order and stays frozen per session, so
-  prompt caching works; edits to the agent's files reach it as change notices.
+- One always-on OpenClaw gateway serves every agent, with a small model proxy and
+  OpenClaw's web chat, so agents never wait for a cold start. The system prompt follows
+  Muse's call order and stays frozen per session, so prompt caching works; edits to the
+  agent's files reach it as change notices.
+- Tools: each agent can read and write its own home folder, including `files/`, the
+  folder you share with it; fetch and search the web; and drive a headless browser.
 - Background events (briefings, handoffs, file changes) reach the model with the
   developer role, signed so the owner's own text can't pose as one.
 
-Not yet: scheduled jobs, memory upkeep and dreaming, proactivity, connectors, sandboxing,
-Postgres. See docs/architecture.md.
+Not yet: scheduled jobs, memory upkeep and dreaming, proactivity, a shell, connectors,
+messaging channels. See docs/architecture.md.
 
 ## Quick start (Codespaces)
 
@@ -30,19 +33,21 @@ Postgres. See docs/architecture.md.
 3. Create and start an agent:
    ```bash
    anamnesis new scout --person "Jeff"
-   anamnesis up scout
+   anamnesis up
    ```
-   `up` prints the agent's first message, the web chat port and its gateway token.
-4. Open the forwarded port (18789 for the first agent) from the Ports tab. Paste the
-   gateway token, choose **Pair this browser**, and run the command the page shows:
-   `anamnesis openclaw scout pair <CODE>`.
-5. `anamnesis down scout` stops it and commits its home folder.
+   `up` starts the platform, prints the agent's first message, the web chat port and the
+   gateway token. Agents created while it runs join without a restart.
+4. Open the forwarded port 18789 from the Ports tab. Paste the gateway token, choose
+   **Pair this browser**, and run the command the page shows: `anamnesis openclaw pair <CODE>`.
+   Pick the agent under **Agents**.
+5. Put files for the agent in `agents/scout/home/files/`.
+6. `anamnesis down` stops the platform and commits every agent's home folder.
 
 To migrate a Muse agent instead, see docs/export-from-muse.md, then:
 
 ```bash
 anamnesis import echo --home ~/exports/home.zip --db ~/exports/muse-db-export/
-anamnesis up echo
+anamnesis up
 ```
 
 ## Commands
@@ -51,14 +56,15 @@ anamnesis up echo
 |---|---|
 | `anamnesis new NAME [--person P] [--display-name D]` | Create from `templates/default` |
 | `anamnesis import NAME --home PATH [--db PATH]` | Migrate a Muse export (folder, .zip or .tar.gz) |
-| `anamnesis up NAME` / `down NAME` | Start (and deliver pending briefings) / stop and commit |
-| `anamnesis status [NAME]` | Running agents, ports, pending briefings |
-| `anamnesis event NAME TEXT [--reply required]` | Send a background event |
-| `anamnesis logs NAME [gateway\|proxy\|usage\|context\|runner]` | Recent logs; `usage` shows tokens and cache hits |
-| `anamnesis openclaw NAME ARGS...` | Any OpenClaw command against that agent |
+| `anamnesis up` / `down` | Start the platform (and deliver pending briefings) / stop it and commit every home |
+| `anamnesis status` | Platform processes, agents, pending briefings |
+| `anamnesis event NAME TEXT [--reply required]` | Send a background event to one agent |
+| `anamnesis logs [gateway\|proxy\|runner\|usage\|context\|events]` | Recent logs; `usage` shows tokens and cache hits |
+| `anamnesis openclaw ARGS...` | Any OpenClaw command against the platform |
 
 Agents live in `agents/NAME/` (gitignored): `home/` (the agent's files, its own git
-repo), `state/` (OpenClaw), `archive/` (import originals), `secrets.env`.
+repo, with `files/` shared with you), `archive/` (import originals), `pending/`. The
+gateway's config, state, logs and `secrets.env` are in `agents/.platform/`.
 
 ## Tests
 

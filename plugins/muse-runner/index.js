@@ -1,8 +1,8 @@
 // Anamnesis runner plugin (POCs 3-4, core slice).
 //
-// POST /anamnesis/event  {"text": "...", "source": "runtime.migration", "reply": "optional"|"required"}
+// POST /anamnesis/event  {"agent": "NAME", "text": "...", "source": "runtime.migration", "reply": "optional"|"required"}
 //   Header x-anamnesis-token must equal ANAMNESIS_RUNNER_TOKEN.
-// The text is signed and run as a turn in the main session. With reply "optional" the
+// The text is signed and run as a turn in that agent's main session. With reply "optional" the
 // agent may end silently (POC 3). The model proxy gives the event the developer role.
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -10,7 +10,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 
-const MAIN_KEY = "agent:main:main";
+const mainKey = (agentId) => `agent:${agentId}:main`;
 
 function signEvent(body, secret = process.env.ANAMNESIS_EVENT_SECRET || "") {
   const sig = crypto.createHmac("sha256", secret).update(body, "utf8").digest("hex");
@@ -52,11 +52,14 @@ export default definePluginEntry({
         let body;
         try { body = await readJson(req); } catch { res.statusCode = 400; res.end("bad json"); return true; }
         if (!body.text) { res.statusCode = 400; res.end("text required"); return true; }
+        const agentId = body.agent || "main";
         const cfg = api.runtime.config.current();
-        const workspaceDir = api.runtime.agent.resolveAgentWorkspaceDir(cfg, "main");
+        const known = (cfg.agents && cfg.agents.entries) || {};
+        if (Object.keys(known).length && !known[agentId]) { res.statusCode = 404; res.end(`no agent ${agentId}`); return true; }
+        const workspaceDir = api.runtime.agent.resolveAgentWorkspaceDir(cfg, agentId);
         let sessionId;
         try {
-          const entry = await api.runtime.agent.session.getSessionEntryAsync({ agentId: "main", sessionKey: MAIN_KEY });
+          const entry = await api.runtime.agent.session.getSessionEntryAsync({ agentId, sessionKey: mainKey(agentId) });
           sessionId = entry && (entry.sessionId || (entry.entry && entry.entry.sessionId));
         } catch (e) { log({ op: "session_lookup_failed", error: String(e) }); }
         sessionId = sessionId || crypto.randomUUID();
@@ -65,17 +68,17 @@ export default definePluginEntry({
         const started = Date.now();
         try {
           const result = await api.runtime.agent.runEmbeddedAgent({
-            agentId: "main", sessionKey: MAIN_KEY, sessionId, runId: crypto.randomUUID(), workspaceDir,
+            agentId, sessionKey: mainKey(agentId), sessionId, runId: crypto.randomUUID(), workspaceDir,
             prompt: text, timeoutMs: body.timeoutMs || 300000,
             terminalReplyExpectation: body.reply === "required" ? "result-required" : "optional",
           });
           const payloads = (result && (result.payloads || (result.result && result.result.payloads))) || [];
           const reply = payloads.map((p) => p.text || "").join("\n").trim();
-          log({ op: "event", source, sessionId, ms: Date.now() - started, replied: Boolean(reply) });
+          log({ op: "event", agent: agentId, source, sessionId, ms: Date.now() - started, replied: Boolean(reply) });
           res.setHeader("content-type", "application/json");
-          res.end(JSON.stringify({ sessionId, source, reply, silent: !reply, ms: Date.now() - started }));
+          res.end(JSON.stringify({ agent: agentId, sessionId, source, reply, silent: !reply, ms: Date.now() - started }));
         } catch (e) {
-          log({ op: "event_error", source, error: String(e && e.stack || e) });
+          log({ op: "event_error", agent: agentId, source, error: String(e && e.stack || e) });
           res.statusCode = 500;
           res.end(JSON.stringify({ error: String(e) }));
         }
