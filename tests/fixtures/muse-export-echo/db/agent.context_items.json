@@ -1,0 +1,5 @@
+[{"seq": 10, "role": "user", "item_kind": "message_text", "text_content": "old message before the checkpoint"},
+ {"seq": 31, "role": "user", "item_kind": "message_text", "text_content": "What soil mix should I use?"},
+ {"seq": 32, "role": "assistant", "item_kind": "message_text", "text_content": "Three options: 60/40 topsoil-compost, Mel's mix, or a bagged raised-bed blend."},
+ {"seq": 33, "role": "developer", "item_kind": "message_text", "text_content": "internal note"},
+ {"seq": 34, "role": "user", "item_kind": "message_text", "text_content": "Let me think about it overnight."}]

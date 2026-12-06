@@ -1,0 +1,8 @@
+{
+  "id": "muse-runner",
+  "name": "Anamnesis runner",
+  "description": "Delivers background events (handoffs, briefings) into the agent's main session as signed developer-role events.",
+  "activation": { "onStartup": true },
+  "contracts": { "tools": ["nothing_to_do"] },
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+}

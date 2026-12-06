@@ -1,0 +1,86 @@
+// Anamnesis runner plugin (POCs 3-4, core slice).
+//
+// POST /anamnesis/event  {"text": "...", "source": "runtime.migration", "reply": "optional"|"required"}
+//   Header x-anamnesis-token must equal ANAMNESIS_RUNNER_TOKEN.
+// The text is signed and run as a turn in the main session. With reply "optional" the
+// agent may end silently (POC 3). The model proxy gives the event the developer role.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { Type } from "typebox";
+import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+
+const MAIN_KEY = "agent:main:main";
+
+function signEvent(body, secret = process.env.ANAMNESIS_EVENT_SECRET || "") {
+  const sig = crypto.createHmac("sha256", secret).update(body, "utf8").digest("hex");
+  return `[anamnesis-event v1 sig=${sig}]\n${body}\n[/anamnesis-event]`;
+}
+
+async function readJson(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return JSON.parse(Buffer.concat(chunks).toString() || "{}");
+}
+
+export default definePluginEntry({
+  id: "muse-runner",
+  name: "Anamnesis runner",
+  description: "Background events into the main session",
+  register(api) {
+    const stateDir = process.env.ANAMNESIS_STATE || path.join(process.env.OPENCLAW_STATE_DIR || ".", "anamnesis");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const log = (o) => fs.appendFileSync(path.join(stateDir, "runner.log"), JSON.stringify({ t: Date.now(), ...o }) + "\n");
+
+    api.registerTool({
+      name: "nothing_to_do",
+      catalogMode: "direct-only",
+      description: "Call when a background message needs no reply to your person; then end your turn with no text.",
+      parameters: Type.Object({ reason: Type.Optional(Type.String()) }),
+      async execute(_id, params) {
+        log({ op: "nothing_to_do", reason: params.reason || "" });
+        return { content: [{ type: "text", text: "Noted. End your turn now with no text." }] };
+      },
+    });
+
+    api.registerHttpRoute({
+      path: "/anamnesis/event",
+      auth: "plugin",
+      handler: async (req, res) => {
+        const token = process.env.ANAMNESIS_RUNNER_TOKEN || "";
+        if (!token || req.headers["x-anamnesis-token"] !== token) { res.statusCode = 401; res.end("unauthorized"); return true; }
+        let body;
+        try { body = await readJson(req); } catch { res.statusCode = 400; res.end("bad json"); return true; }
+        if (!body.text) { res.statusCode = 400; res.end("text required"); return true; }
+        const cfg = api.runtime.config.current();
+        const workspaceDir = api.runtime.agent.resolveAgentWorkspaceDir(cfg, "main");
+        let sessionId;
+        try {
+          const entry = await api.runtime.agent.session.getSessionEntryAsync({ agentId: "main", sessionKey: MAIN_KEY });
+          sessionId = entry && (entry.sessionId || (entry.entry && entry.entry.sessionId));
+        } catch (e) { log({ op: "session_lookup_failed", error: String(e) }); }
+        sessionId = sessionId || crypto.randomUUID();
+        const source = body.source || "runtime";
+        const text = signEvent(`message_source: ${source}\n${body.text}`);
+        const started = Date.now();
+        try {
+          const result = await api.runtime.agent.runEmbeddedAgent({
+            agentId: "main", sessionKey: MAIN_KEY, sessionId, runId: crypto.randomUUID(), workspaceDir,
+            prompt: text, timeoutMs: body.timeoutMs || 300000,
+            terminalReplyExpectation: body.reply === "required" ? "result-required" : "optional",
+          });
+          const payloads = (result && (result.payloads || (result.result && result.result.payloads))) || [];
+          const reply = payloads.map((p) => p.text || "").join("\n").trim();
+          log({ op: "event", source, sessionId, ms: Date.now() - started, replied: Boolean(reply) });
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ sessionId, source, reply, silent: !reply, ms: Date.now() - started }));
+        } catch (e) {
+          log({ op: "event_error", source, error: String(e && e.stack || e) });
+          res.statusCode = 500;
+          res.end(JSON.stringify({ error: String(e) }));
+        }
+        return true;
+      },
+    });
+  },
+});

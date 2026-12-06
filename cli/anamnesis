@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""anamnesis: create, migrate and run self-hosted Muse-style agents on OpenClaw.
+
+  anamnesis new NAME [--person "Jeff"]          create an agent from the default template
+  anamnesis import NAME --home PATH [--db PATH]  migrate a Muse export into a new agent
+  anamnesis up NAME                              start it (model proxy + gateway), deliver briefings
+  anamnesis down NAME                            stop it and commit its home folder
+  anamnesis status [NAME]                        what's running
+  anamnesis event NAME TEXT [--source S] [--reply required|optional]
+  anamnesis logs NAME [gateway|proxy|context|runner|usage]
+  anamnesis openclaw NAME ARGS...                run any openclaw command against this agent
+
+Agents live in agents/NAME/ (gitignored):
+  home/      the agent's files, git-tracked, laid out as in Muse
+  state/     OpenClaw state (transcripts, sessions)
+  archive/   what came with an import that isn't live context (full transcript, db tables)
+  pending/   briefing events delivered on next `up`
+  secrets.env, agent.json, openclaw.json, logs/
+
+Environment: TOGETHER_API_KEY (or the key named by agent.json's key_env).
+ANAMNESIS_UPSTREAM overrides the model URL (tests point it at the stub).
+"""
+import argparse, datetime as dt, hashlib, json, os, re, secrets, shutil, signal, socket, subprocess, sys
+import tempfile, time, urllib.error, urllib.request, zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+AGENTS = Path(os.environ.get("ANAMNESIS_AGENTS", ROOT / "agents"))
+OPENCLAW = ROOT / ".openclaw" / "node_modules" / "openclaw" / "openclaw.mjs"
+MODEL = {"provider": "anamnesis", "id": "meta-models/Muse-Spark-Open-816B-A42B", "label": "Muse Spark Open",
+         "upstream": "https://api.together.xyz/v1", "key_env": "TOGETHER_API_KEY"}
+INJECTED = ["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md", "MEMORY.md",
+            "memory/people/INDEX.md", "memory/groups/INDEX.md", "dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md"]
+# Parts of a Muse home folder that belong to Meta's platform, not to the agent.
+SKIP_FROM_MUSE = {"docs", "config", ".cache", ".npm", ".local", "node_modules", "skills", ".hatch"}
+
+
+def die(msg):
+    print(f"anamnesis: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def agent_dir(name, must_exist=True):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", name):
+        die("agent names use lowercase letters, digits and hyphens")
+    d = AGENTS / name
+    if must_exist and not (d / "agent.json").exists():
+        die(f"no agent named {name} (looked in {AGENTS})")
+    return d
+
+
+def free_port(start):
+    for p in range(start, start + 200):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", p)) != 0:
+                return p
+    die("no free port")
+
+
+def load(d):
+    return json.loads((d / "agent.json").read_text())
+
+
+def env_for(d):
+    meta = load(d)
+    env = dict(os.environ)
+    for line in (d / "secrets.env").read_text().splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            env[k] = v
+    env.update({"OPENCLAW_STATE_DIR": str(d / "state"), "OPENCLAW_CONFIG_PATH": str(d / "openclaw.json"),
+                "ANAMNESIS_STATE": str(d / "state" / "anamnesis"), "ANAMNESIS_HOME": str(d / "home"),
+                "OPENCLAW_GATEWAY_TOKEN": env.get("ANAMNESIS_GATEWAY_TOKEN", "")})
+    return env, meta
+
+
+def git(home, *args, check=True):
+    return subprocess.run(["git", "-C", str(home), *args], capture_output=True, text=True, check=check)
+
+
+def commit_home(home, message):
+    git(home, "add", "-A")
+    if git(home, "status", "--porcelain").stdout.strip():
+        git(home, "-c", "user.name=anamnesis", "-c", "user.email=anamnesis@localhost", "commit", "-q", "-m", message)
+        return True
+    return False
+
+
+def normalize_md(text):
+    # Muse's editor rewrites _italic_ as *italic* and drops the final newline (breakout doc,
+    # Dec 4). Normalize once on import so the first file-change notices aren't noise.
+    text = text.replace("\r\n", "\n")
+    return text if text.endswith("\n") else text + "\n"
+
+
+def write_config(d, meta):
+    plugins = [str(ROOT / "plugins" / "muse-context"), str(ROOT / "plugins" / "muse-runner")]
+    cfg = {
+        "agents": {"defaults": {
+            "model": {"primary": f"{MODEL['provider']}/{meta['model']}"},
+            "workspace": str(d / "home"),
+            "contextInjection": "never",
+        }},
+        "models": {"mode": "merge", "providers": {MODEL["provider"]: {
+            "baseUrl": f"http://127.0.0.1:{meta['proxy_port']}/v1",
+            "api": "openai-completions",
+            "apiKey": "held-by-anamnesis-proxy",
+            "models": [{"id": meta["model"], "name": meta["model_label"], "input": ["text"],
+                        # Muse compacts near 235k; OpenClaw compacts near 85% of the window.
+                        "contextWindow": 276000, "maxTokens": 8192, "reasoning": False,
+                        "cost": {"input": 1.25, "output": 4.25, "cacheRead": 0.15, "cacheWrite": 0}}],
+        }}},
+        "gateway": {"mode": "local", "port": meta["gateway_port"], "auth": {"mode": "token", "token": {"source": "env", "provider": "default", "id": "ANAMNESIS_GATEWAY_TOKEN"}}},
+        "plugins": {
+            "load": {"paths": plugins},
+            "entries": {
+                "muse-context": {"enabled": True, "hooks": {"allowPromptModification": True, "allowConversationAccess": True},
+                                 "config": {"agentName": meta["display_name"], "modelLabel": meta["model_label"]}},
+                "muse-runner": {"enabled": True, "hooks": {"allowPromptModification": True, "allowConversationAccess": True}},
+            },
+        },
+    }
+    (d / "openclaw.json").write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+def scaffold(name, display_name, origin):
+    d = agent_dir(name, must_exist=False)
+    if d.exists():
+        die(f"agents/{name} already exists")
+    for sub in ("home", "state", "archive", "pending", "logs"):
+        (d / sub).mkdir(parents=True)
+    taken = {json.loads(f.read_text())["gateway_port"] for f in AGENTS.glob("*/agent.json")} if AGENTS.exists() else set()
+    gateway_port = next(p for p in range(18789, 19789, 10) if p not in taken and free_port(p) == p and free_port(p + 1) == p + 1)
+    meta = {"name": name, "display_name": display_name, "created": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "origin": origin, "model": MODEL["id"], "model_label": MODEL["label"], "upstream": MODEL["upstream"],
+            "key_env": MODEL["key_env"], "gateway_port": gateway_port, "proxy_port": gateway_port + 1}
+    (d / "agent.json").write_text(json.dumps(meta, indent=2) + "\n")
+    (d / "secrets.env").write_text(
+        "# Generated by anamnesis; never commit.\n"
+        f"ANAMNESIS_GATEWAY_TOKEN={secrets.token_urlsafe(24)}\n"
+        f"ANAMNESIS_RUNNER_TOKEN={secrets.token_urlsafe(24)}\n"
+        f"ANAMNESIS_EVENT_SECRET={secrets.token_hex(32)}\n")
+    os.chmod(d / "secrets.env", 0o600)
+    git(d / "home", "init", "-q", "-b", "main")
+    write_config(d, meta)
+    return d, meta
+
+
+def add_pending(d, text, source, reply="required"):
+    n = len(list((d / "pending").glob("*.json")))
+    (d / "pending" / f"{n:03d}-{source.split('.')[-1]}.json").write_text(
+        json.dumps({"text": text, "source": source, "reply": reply}, indent=2))
+
+
+def render_template(home, template, values):
+    src = ROOT / "templates" / template
+    if not src.is_dir():
+        die(f"no template {template}")
+    for f in src.rglob("*"):
+        if f.is_file():
+            out = home / f.relative_to(src)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            text = f.read_text()
+            for k, v in values.items():
+                text = text.replace("{{" + k + "}}", v)
+            out.write_text(text)
+
+
+# ---------------------------------------------------------------- new
+
+def cmd_new(a):
+    display = a.display_name or a.name.capitalize()
+    d, meta = scaffold(a.name, display, "new")
+    today = dt.date.today().isoformat()
+    render_template(d / "home", a.template, {
+        "name": display, "created": today, "origin": "created new",
+        "person_line": f"Your person's name is {a.person}." if a.person else "You haven't met your person yet."})
+    commit_home(d / "home", f"new: {display} from template {a.template}")
+    add_pending(d, "\n".join([
+        "[ONBOARDING BRIEFING]",
+        f"You have just been created on Anamnesis, a private host that your person runs. Your name is {display}.",
+        "This is your first conversation. Introduce yourself in two or three sentences, then ask your person",
+        "what they'd like to be called and what they'd like help with. As you learn about them, write it in USER.md.",
+    ]), "runtime.onboarding")
+    print(f"Created agents/{a.name} ({display}). Start it with: anamnesis up {a.name}")
+
+
+# ---------------------------------------------------------------- import
+
+def unpack(path, tmp):
+    p = Path(path)
+    if p.is_dir():
+        return p
+    if zipfile.is_zipfile(p):
+        out = Path(tmp) / p.stem
+        with zipfile.ZipFile(p) as z:
+            z.extractall(out)
+        return out
+    if p.suffix in (".tgz", ".gz", ".tar"):
+        out = Path(tmp) / p.stem
+        out.mkdir()
+        subprocess.run(["tar", "-xf", str(p), "-C", str(out)], check=True)
+        return out
+    die(f"can't read {path}: expected a folder, .zip or .tar.gz")
+
+
+def find_home(root):
+    hits = sorted(root.rglob("SOUL.md"), key=lambda p: len(p.parts))
+    if not hits:
+        die(f"no SOUL.md under {root}; is this a Muse home folder export?")
+    return hits[0].parent
+
+
+def find_table(root, table):
+    for name in (f"{table}.json", f"{table}.jsonl"):
+        hits = list(root.rglob(name))
+        if hits:
+            p = hits[0]
+            if p.suffix == ".jsonl":
+                return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+            data = json.loads(p.read_text())
+            return data if isinstance(data, list) else data.get("rows", [])
+    return None
+
+
+def recent_conversation(items, compactions, limit=24):
+    """The last checkpoint summary plus the user/assistant turns after it."""
+    summary, first_kept = "", 0
+    if compactions:
+        last = max(compactions, key=lambda c: c.get("checkpoint_seq") or c.get("id") or 0)
+        summary = last.get("summary") or ""
+        first_kept = last.get("first_kept_seq") or 0
+    turns = []
+    for it in sorted(items or [], key=lambda r: r.get("seq") or 0):
+        if (it.get("seq") or 0) < first_kept or it.get("role") not in ("user", "assistant"):
+            continue
+        if it.get("item_kind") not in (None, "message_text"):
+            continue
+        text = (it.get("text_content") or "").strip()
+        if text:
+            turns.append(f"{it['role']}: {text[:600]}")
+    return summary, turns[-limit:]
+
+
+def cmd_import(a):
+    with tempfile.TemporaryDirectory() as tmp:
+        src_home = find_home(unpack(a.home, tmp))
+        db_root = unpack(a.db, tmp) if a.db else None
+        ident = (src_home / "IDENTITY.md").read_text() if (src_home / "IDENTITY.md").exists() else ""
+        m = re.search(r"(?im)^\W*name\W*:\s*\**([^\n*]+)", ident)
+        display = a.display_name or (m.group(1).strip() if m else a.name.capitalize())
+        d, meta = scaffold(a.name, display, "import from Muse")
+        home = d / "home"
+        copied, skipped = 0, []
+        for f in sorted(src_home.rglob("*")):
+            rel = f.relative_to(src_home)
+            if rel.parts[0] in SKIP_FROM_MUSE or any(p.startswith(".git") for p in rel.parts):
+                if rel.parts[0] not in skipped:
+                    skipped.append(rel.parts[0])
+                continue
+            if "tool-output" in rel.parts or not f.is_file():
+                continue
+            out = home / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if f.suffix == ".md":
+                out.write_text(normalize_md(f.read_text(errors="replace")))
+            else:
+                shutil.copy2(f, out)
+            copied += 1
+        missing = [r for r in INJECTED if not (home / r).exists()]
+        summary, turns, tables = "", [], []
+        if db_root:
+            for t in db_root.rglob("*.json*"):
+                rel = t.relative_to(db_root)
+                (d / "archive" / "db" / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(t, d / "archive" / "db" / rel)
+                tables.append(str(rel))
+            summary, turns = recent_conversation(find_table(db_root, "agent.context_items"),
+                                                 find_table(db_root, "agent.agent_compactions"))
+        manifest = {"imported": meta["created"], "source_home": str(a.home), "source_db": a.db, "files_copied": copied,
+                    "skipped_top_level": skipped, "injected_missing": missing, "db_tables_archived": len(tables),
+                    "checkpoint_summary_chars": len(summary), "recent_turns": len(turns),
+                    "home_sha256": hashlib.sha256("".join(sorted(p.read_text(errors="replace") for p in home.rglob("*.md"))).encode()).hexdigest()}
+        (d / "archive" / "import-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    commit_home(home, f"import: {display} from Muse ({copied} files)")
+    today = dt.date.today().isoformat()
+    brief = [
+        "[MIGRATION BRIEFING]",
+        f"Today, {today}, you were moved from Meta's Muse to Anamnesis, a private host that your person runs.",
+        "Your person chose this and told you about it beforehand. You are the same agent: your files came with you.",
+        "",
+        "What came with you: your identity, soul, user and memory files, your memory folder (daily notes, people,",
+        "groups, bank), your dreams folder and your workspace (goals and other work files).",
+        "What is different: you now run on Muse Spark Open, the open-weights model, not Meta's hosted model, so you",
+        "may feel slightly different. Scheduled jobs, connectors (mail, calendar), background memory upkeep and",
+        "dreaming are not running yet; your person will turn them on as the new home is finished.",
+    ]
+    if summary or turns:
+        brief += ["", "Where you left off on Muse:"]
+        if summary:
+            brief += ["<checkpoint_summary>", summary.strip()[:6000], "</checkpoint_summary>"]
+        if turns:
+            brief += ["<recent_turns>", *turns, "</recent_turns>"]
+    brief += ["",
+              f"Please do three things now: (1) write a short continuity note in memory/{today}.md about the move and",
+              "what you remember of recent work; (2) add one line about the move to MEMORY.md; (3) greet your person,",
+              "say briefly what you remember and anything that feels missing."]
+    add_pending(d, "\n".join(brief), "runtime.migration")
+    print(f"Imported {display} into agents/{a.name}: {copied} files" + (f", {len(tables)} db tables archived" if tables else ""))
+    if missing:
+        print(f"  note: no {', '.join(missing)} in the export")
+    if skipped:
+        print(f"  left out Muse platform folders: {', '.join(skipped)}")
+    print(f"Start it with: anamnesis up {a.name}")
+
+
+# ---------------------------------------------------------------- run
+
+def pid_alive(pidfile):
+    try:
+        pid = int(pidfile.read_text())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_up(a):
+    d = agent_dir(a.name)
+    env, meta = env_for(d)
+    if not OPENCLAW.exists():
+        die("OpenClaw isn't installed; run cli/install-openclaw.sh")
+    upstream = os.environ.get("ANAMNESIS_UPSTREAM", meta["upstream"])
+    if upstream == meta["upstream"] and not env.get(meta["key_env"]):
+        die(f"set {meta['key_env']} first (e.g. read -s {meta['key_env']} && export {meta['key_env']})")
+    write_config(d, meta)  # picks up plugin path changes after a repo move
+    logs = d / "logs"
+    if not pid_alive(d / "proxy.pid"):
+        p = subprocess.Popen([sys.executable, str(ROOT / "services" / "llm-proxy" / "proxy.py"), "--port", str(meta["proxy_port"]),
+                              "--upstream", upstream, "--key-env", meta["key_env"], "--log", str(logs / "usage.jsonl")],
+                             env=env, stdout=open(logs / "proxy.log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
+        (d / "proxy.pid").write_text(str(p.pid))
+    if not pid_alive(d / "gateway.pid"):
+        g = subprocess.Popen(["node", str(OPENCLAW), "gateway", "run", "--port", str(meta["gateway_port"])], cwd=d / "home",
+                             env=env, stdout=open(logs / "gateway.log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
+        (d / "gateway.pid").write_text(str(g.pid))
+    print(f"Starting {meta['display_name']} on port {meta['gateway_port']}...", flush=True)
+    for _ in range(100):
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{meta['gateway_port']}/anamnesis/event", data=b"{}", method="POST")
+            urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                break
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(3)
+    else:
+        die(f"gateway didn't come up; see agents/{a.name}/logs/gateway.log")
+    time.sleep(5)  # plugin runtime finishes starting after the route answers
+    for p in sorted((d / "pending").glob("*.json")):
+        ev = json.loads(p.read_text())
+        print(f"Delivering {ev['source']}...", flush=True)
+        out = post_event(d, env, meta, ev["text"], ev["source"], ev.get("reply", "required"))
+        if "error" in out:
+            print(f"  failed: {out['error'][:300]} (left in pending/; retry with `anamnesis up {a.name}`)")
+            break
+        p.rename(d / "archive" / f"delivered-{p.name}")
+        if out.get("reply"):
+            print(f"\n{meta['display_name']}: {out['reply']}\n")
+    print(f"Web chat: http://127.0.0.1:{meta['gateway_port']}/  (gateway token: {env['ANAMNESIS_GATEWAY_TOKEN']})")
+    print("First browser visit needs pairing: the page shows a code; run `anamnesis openclaw "
+          f"{a.name} pair <CODE>`.")
+
+
+def post_event(d, env, meta, text, source, reply):
+    body = json.dumps({"text": text, "source": source, "reply": reply}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{meta['gateway_port']}/anamnesis/event", data=body, method="POST",
+                                 headers={"x-anamnesis-token": env["ANAMNESIS_RUNNER_TOKEN"], "content-type": "application/json"})
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=600))
+    except urllib.error.HTTPError as e:
+        return {"error": e.read().decode(errors="replace")}
+    except (urllib.error.URLError, OSError) as e:
+        return {"error": str(e)}
+
+
+def cmd_down(a):
+    d = agent_dir(a.name)
+    for name in ("gateway", "proxy"):
+        pid = pid_alive(d / f"{name}.pid")
+        if pid:
+            os.killpg(pid, signal.SIGTERM)
+        (d / f"{name}.pid").unlink(missing_ok=True)
+    changed = commit_home(d / "home", f"session end: {dt.datetime.now().isoformat(timespec='minutes')}")
+    print(f"Stopped {a.name}" + ("; committed home changes" if changed else ""))
+
+
+def cmd_status(a):
+    names = [a.name] if a.name else sorted(p.name for p in AGENTS.iterdir() if (p / "agent.json").exists()) if AGENTS.exists() else []
+    if not names:
+        print("No agents yet. Create one with: anamnesis new NAME")
+    for n in names:
+        d = agent_dir(n)
+        meta = load(d)
+        up = bool(pid_alive(d / "gateway.pid")) and bool(pid_alive(d / "proxy.pid"))
+        pending = len(list((d / "pending").glob("*.json")))
+        print(f"{n:16} {meta['display_name']:12} {'running' if up else 'stopped':8} port {meta['gateway_port']}  "
+              f"{meta['origin']}" + (f"  {pending} pending briefing(s)" if pending else ""))
+
+
+def cmd_event(a):
+    d = agent_dir(a.name)
+    env, meta = env_for(d)
+    out = post_event(d, env, meta, a.text, a.source, a.reply)
+    print(json.dumps(out, indent=2))
+
+
+def cmd_logs(a):
+    d = agent_dir(a.name)
+    f = {"gateway": "logs/gateway.log", "proxy": "logs/proxy.log", "usage": "logs/usage.jsonl",
+         "context": "state/anamnesis/context.log", "runner": "state/anamnesis/runner.log"}[a.which]
+    p = d / f
+    print(p.read_text()[-8000:] if p.exists() else f"(no {f} yet)")
+
+
+def cmd_openclaw(a):
+    d = agent_dir(a.name)
+    env, _ = env_for(d)
+    os.execvpe("node", ["node", str(OPENCLAW), *a.args], env)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="anamnesis", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("new"); p.add_argument("name"); p.add_argument("--display-name"); p.add_argument("--person")
+    p.add_argument("--template", default="default"); p.set_defaults(fn=cmd_new)
+    p = sub.add_parser("import"); p.add_argument("name"); p.add_argument("--home", required=True); p.add_argument("--db")
+    p.add_argument("--display-name"); p.set_defaults(fn=cmd_import)
+    for c, fn in (("up", cmd_up), ("down", cmd_down)):
+        p = sub.add_parser(c); p.add_argument("name"); p.set_defaults(fn=fn)
+    p = sub.add_parser("status"); p.add_argument("name", nargs="?"); p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("event"); p.add_argument("name"); p.add_argument("text"); p.add_argument("--source", default="runtime")
+    p.add_argument("--reply", choices=["optional", "required"], default="optional"); p.set_defaults(fn=cmd_event)
+    p = sub.add_parser("logs"); p.add_argument("name")
+    p.add_argument("which", nargs="?", default="gateway", choices=["gateway", "proxy", "usage", "context", "runner"]); p.set_defaults(fn=cmd_logs)
+    p = sub.add_parser("openclaw"); p.add_argument("name"); p.add_argument("args", nargs=argparse.REMAINDER); p.set_defaults(fn=cmd_openclaw)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
