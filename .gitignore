@@ -1,0 +1,13 @@
+# Agent instances hold real people's data and secrets; never commit them.
+agents/
+*.env
+.env*
+# Muse exports
+*export*.zip
+exports/
+# Local installs and runtime output
+.openclaw/
+node_modules
+__pycache__/
+*.log
+*.pid
