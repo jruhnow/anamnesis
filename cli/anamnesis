@@ -460,6 +460,7 @@ def after_create():
     write_config()
     if platform_running():
         print("The platform is running; delivering the briefing...", flush=True)
+        wait_started()
         deliver_pending()
     else:
         print("Start it with: anamnesis up")
@@ -501,6 +502,45 @@ def plugin_load_problems():
         return []
     lines = [l for l in log.read_text(errors="replace").splitlines()[-3000:] if "blocked plugin candidate" in l or "failed during load" in l or "plugin load failed" in l.lower()]
     return lines[-5:]
+
+
+def wait_started(timeout=600):
+    """Wait for OpenClaw's documented readiness endpoint (/startupz) to report "started":
+    the HTTP listener answers well before each agent's database has been inspected and
+    admitted, and an agent turn before that fails (AgentDatabaseAdmissionError). Slow
+    machines, such as a Codespace, can take minutes on the first start."""
+    end, said = time.time() + timeout, None
+    while time.time() < end:
+        try:
+            if urllib.request.urlopen(f"http://127.0.0.1:{PORTS['gateway']}/startupz", timeout=5).status == 200:
+                return True
+        except urllib.error.HTTPError as e:
+            try:
+                reason = json.loads(e.read()).get("pendingReason") or "starting"
+            except ValueError:
+                reason = "starting"
+            if reason != said:
+                print(f"  waiting for the gateway to finish starting ({reason})...", flush=True)
+                said = reason
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(1)
+    return False
+
+
+TRANSIENT = ("AgentDatabaseAdmissionError", "has not completed startup", "no agent ", "startup-sidecars",
+             "Connection refused", "timed out", "503")
+
+
+def post_event_retry(name, text, source, reply, budget=300):
+    """post_event, retried while the gateway is still bringing an agent up."""
+    end = time.time() + budget
+    while True:
+        out = post_event(name, text, source, reply)
+        err = out.get("error", "")
+        if not err or not any(t in err for t in TRANSIENT) or time.time() > end:
+            return out
+        time.sleep(3)
 
 
 def spawn(name, argv, env, cwd=None):
@@ -549,8 +589,8 @@ def cmd_up(a):
             die("the gateway is up but didn't load the Anamnesis plugins:\n  " + "\n  ".join(problems)
                 + "\nRun `anamnesis down`, then `anamnesis up` again (it fixes file permissions on start).")
         die("gateway didn't come up; see `anamnesis logs gateway`")
-    if started:
-        time.sleep(5)  # plugin runtime finishes starting after the route answers
+    if not wait_started():
+        die("the gateway answered but never finished starting; see `anamnesis logs gateway`")
     for _ in range(50):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{PORTS['runner']}/health", timeout=2)
@@ -570,11 +610,9 @@ def deliver_pending(only=None):
         for p in sorted((d / "pending").glob("*.json")):
             ev = json.loads(p.read_text())
             print(f"Delivering {ev['source']} to {name}...", flush=True)
-            for _ in range(30):  # a just-created agent is live once the gateway hot-applies the config
-                out = post_event(name, ev["text"], ev["source"], ev.get("reply", "required"))
-                if not out.get("error", "").startswith("no agent"):
-                    break
-                time.sleep(2)
+            # A just-created agent is live once the gateway hot-applies the config and admits
+            # its database; retry until then.
+            out = post_event_retry(name, ev["text"], ev["source"], ev.get("reply", "required"))
             if "error" in out:
                 print(f"  failed: {out['error'][:300]} (left in pending/; retry with `anamnesis up`)")
                 break
@@ -628,7 +666,7 @@ def cmd_status(a):
 
 def cmd_event(a):
     agent_dir(a.name)
-    print(json.dumps(post_event(a.name, a.text, a.source, a.reply), indent=2))
+    print(json.dumps(post_event_retry(a.name, a.text, a.source, a.reply), indent=2))
 
 
 def cmd_logs(a):

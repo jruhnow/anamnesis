@@ -20,6 +20,12 @@ The first real Codespace run failed three ways that runs on a plain host can't s
 - **The minimal stand-in sandbox image** assumed root; commands run as the home folder's
   owner, so `/tmp` must be world-writable, and OpenClaw provisions the sandbox with git.
 
+A fourth showed up on a restart with existing state: the gateway's listener answers
+before each agent's database has been inspected and admitted, and a turn sent then fails
+(`AgentDatabaseAdmissionError`). `anamnesis up` now waits for OpenClaw's documented
+readiness endpoint (`/startupz` → `started`) before delivering anything, and retries a
+delivery while an agent is still being admitted.
+
 `tests/codespace_sim.sh` now runs every suite the way a Codespace does: inside a
 container, as uid 1000, with a world-writable checkout and umask 000, after a fresh
 install, with Docker reached through the host socket (`CS_SIM_DOCKER=dood`) or a daemon

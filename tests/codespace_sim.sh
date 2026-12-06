@@ -12,6 +12,9 @@
 # The container borrows the host's /usr and /opt (Node 24, Python, git, Chrome), so it
 # needs no image downloads.
 #
+# CS_SIM_CPUS limits the container's CPUs (default 2, a basic Codespace), which makes
+# startup slow enough to show races between the gateway's listener and its agents.
+#
 # Usage: tests/codespace_sim.sh [suite ...]     (default: e2e scenarios_m3 scenarios_m4 scenarios_m5)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,7 +39,7 @@ if [ "$MODE" = dind ]; then
 else
   DOCKER_ARGS=(-v /var/run/docker.sock:/var/run/docker.sock --group-add "$DOCKER_GID")
 fi
-docker run -d --name "$NAME" --hostname codespaces-sim --network host --tmpfs /tmp:mode=1777,exec \
+docker run -d --name "$NAME" --hostname codespaces-sim --network host --cpus "${CS_SIM_CPUS:-2}" --tmpfs /tmp:mode=1777,exec \
   -v /usr:/usr:ro -v /opt:/opt:ro -v /etc/ssl:/etc/ssl:ro -v /etc/alternatives:/etc/alternatives:ro -v /etc/ld.so.cache:/etc/ld.so.cache:ro \
   -v "$WS/workspaces:/workspaces" "${DOCKER_ARGS[@]}" "${CA[@]}" \
   -e HTTPS_PROXY="${HTTPS_PROXY:-}" -e HTTP_PROXY="${HTTP_PROXY:-}" -e NO_PROXY="${NO_PROXY:-}" \
