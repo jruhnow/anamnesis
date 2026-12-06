@@ -2,6 +2,29 @@
 
 Newest first. Earlier decisions (M0) are in anamnesis-experiments/docs/decisions.md.
 
+## 2026-12-06 · Memory loops (M3): how the first version differs from the design
+
+- **Store: SQLite per agent, not Postgres.** `agents/NAME/anamnesis.db` (schema in
+  `plugins/muse-memory/schema.sql`, tables shaped after section 4). One file per agent
+  keeps an agent portable as one folder and needs no database server in a Codespace.
+  Postgres comes back if we need cross-agent queries or the compose stack wants it.
+- **Transcript mirror via `agent_end`.** The memory loops read our own copy of the
+  transcript, written by the muse-memory plugin after each run, instead of OpenClaw's
+  internal session store (documented plugin APIs only). Messages are keyed by session,
+  role, time and text, because OpenClaw redelivers the whole session each run.
+- **Search: BM25 (SQLite FTS5) over the same lines Muse indexes**, top 8. The design's
+  all-MiniLM embeddings and jina reranker are not in yet; they need model downloads and an
+  embed service. Search reindexes changed files lazily when called.
+- **Relationships without a model call.** People and group pages list the active claims
+  about them, each citing its daily-note line; Muse's pages are likely richer prose.
+- **Dreaming runs between 03:00 and 08:00 the owner's local time.** A night missed
+  entirely (platform down until after 08:00) is skipped, not caught up.
+- **Forgetting a person** removes their page, index line, claims (marked forgotten, text
+  blanked) and the lines naming them in MEMORY.md and the daily notes. Their mentions in
+  the mirrored transcript stay, as the transcript is the record of what was said.
+- **Test clock.** The runner reads time from a clock file the scenario tests can move
+  (`anamnesis clock +1h`), so a night runs in seconds (design section 14).
+
 ## 2026-12-06 · First tools: a shared folder, the web and a browser (M2)
 
 Every agent gets OpenClaw's file tools confined to its home folder

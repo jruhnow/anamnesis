@@ -12,4 +12,4 @@ jruhnow/anamnesis-experiments.
   which is gitignored.
 - OpenClaw is pinned (see README). Plugins use only documented plugin APIs; if a change
   needs OpenClaw internals, record it in docs/decisions.md first.
-- `tests/e2e.sh` must pass against the stub model before pushing.
+- `tests/e2e.sh` and the `tests/scenarios_*.sh` suites must pass against the stub model before pushing.
