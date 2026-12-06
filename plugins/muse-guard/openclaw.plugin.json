@@ -1,0 +1,7 @@
+{
+  "id": "muse-guard",
+  "name": "Anamnesis guard",
+  "description": "Asks the owner before actions with outside effects (browser clicks, typing and form submits; requests that could carry data out after reading external content) and records every decision.",
+  "activation": { "onStartup": true },
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+}

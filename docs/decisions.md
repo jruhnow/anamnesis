@@ -2,6 +2,41 @@
 
 Newest first. Earlier decisions (M0) are in anamnesis-experiments/docs/decisions.md.
 
+## 2026-12-06 · Hardening (M5): first-version choices
+
+- **Sandbox: OpenClaw's Docker backend, on whenever Docker runs.** Every agent and
+  worker turn is sandboxed (`mode: all`, one container per agent): no network, read-only
+  root, all capabilities dropped, 6 GiB and 1.5 CPUs, the home folder mounted read-write,
+  no host environment. Only then do agents get `exec` and `process`. Without Docker they
+  have no shell. `tools.sandbox.tools.allow` repeats our tool list, because a sandboxed
+  turn otherwise falls back to OpenClaw's narrower default set.
+- **gVisor is the Docker daemon's job.** The Docker backend has no runtime setting, so
+  gVisor applies when the daemon's `default-runtime` is `runsc`; `anamnesis status`
+  says which runtime is in use. Not tested here (no `runsc` in the lab).
+- **Container user = the home folder's owner** (OpenClaw's default). Run the platform as
+  a normal user, as a Codespace does, and commands run as that user; a root-owned home
+  (as in our lab) runs them as root.
+- **Approvals use OpenClaw's own prompt** (`before_tool_call` → `requireApproval`), so the
+  model can't fake a yes. Browser clicks, typing, form fills and submits ask the owner;
+  after a run reads external content, a `web_fetch` or browser navigation carrying a query
+  string asks too (the light taint rule). Workers can't be asked, so the guard refuses
+  those actions outright. Where there's no approval surface (CLI and background runs),
+  OpenClaw fails closed. Every request and decision is recorded in the agent's store.
+  The allow path is only exercised from the web chat, by hand.
+- **Egress gateway** (`services/egress`): a forward proxy for the browser and the gateway's
+  web fetches that refuses private destinations, supports per-client allowlists and logs
+  every connection to `agents/.platform/audit.db`; plus `/svc/<name>/` credential
+  injection, where callers hold only a `cred:<uuid>` surrogate scoped to one service. The
+  model key stays in the model proxy, as before. The sandbox has no network at all for
+  now; giving it egress-only network is the next step when a job needs it.
+- **Backups:** `anamnesis backup` writes one archive (per agent: a git bundle of the home,
+  shared files, a consistent copy of the store, metadata; plus OpenClaw's own state
+  backup and the platform's secrets and audit log) with a hash manifest, encrypted with
+  openssl when `ANAMNESIS_BACKUP_KEY` is set. `anamnesis restore` checks every hash and
+  only restores into an empty agents folder. Nightly scheduling and offsite copies
+  (restic) are not built; run it from cron for now.
+- **Hooks** stay unbuilt: they can run in the sandbox now, which is the next piece.
+
 ## 2026-12-06 · Scheduler and proactivity (M4): first-version choices
 
 - **Workers are a second OpenClaw agent per agent** (`NAME-worker`), sharing the home
