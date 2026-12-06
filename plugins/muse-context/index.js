@@ -20,6 +20,7 @@ export const INJECTED = ["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USE
   "memory/people/INDEX.md", "memory/groups/INDEX.md", "dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md"];
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const INSTRUCTIONS = fs.readFileSync(path.join(HERE, "standing-instructions.md"), "utf8").trimEnd();
+const WORKER = fs.readFileSync(path.join(HERE, "worker-preamble.md"), "utf8").trimEnd();
 
 export function signEvent(body, secret = process.env.ANAMNESIS_EVENT_SECRET || "") {
   const sig = crypto.createHmac("sha256", secret).update(body, "utf8").digest("hex");
@@ -80,11 +81,14 @@ export default definePluginEntry({
       const files = readInjected(ws);
       const meta = agentMeta(ws, agentId);
       const name = meta.display_name || cfg.agentName;
-      const identity = name
-        ? `You are ${name}, a personal agent. Your purpose is to make your person's life better.`
-        : "You are a personal agent. Your purpose is to make your person's life better.";
-      const runtime = `Runtime: host=anamnesis | agent=${meta.name || agentId || "main"} | model=${cfg.modelLabel || "muse-spark-open"} | os=linux | timezone=${meta.timezone || "UTC"} | max_depth=2`;
-      const prompt = [identity, INSTRUCTIONS, standingContext(files), runtime].join("\n\n");
+      const worker = String(agentId || "").endsWith("-worker");
+      const identity = worker
+        ? `You are a background worker for ${name || "a personal agent"}, running one scheduled job. You work alone; nobody reads your text except through job_finish.`
+        : name
+          ? `You are ${name}, a personal agent. Your purpose is to make your person's life better.`
+          : "You are a personal agent. Your purpose is to make your person's life better.";
+      const runtime = `Runtime: host=anamnesis | agent=${meta.name || agentId || "main"} | session=${worker ? "worker" : "main"} | model=${cfg.modelLabel || "muse-spark-open"} | os=linux | timezone=${meta.timezone || "UTC"} | depth=${worker ? 1 : 0} | max_depth=2`;
+      const prompt = [identity, worker ? WORKER : INSTRUCTIONS, standingContext(files), runtime].join("\n\n");
       return { prompt, seen: files, builtAt: new Date().toISOString() };
     }
 

@@ -2,6 +2,30 @@
 
 Newest first. Earlier decisions (M0) are in anamnesis-experiments/docs/decisions.md.
 
+## 2026-12-06 · Scheduler and proactivity (M4): first-version choices
+
+- **Workers are a second OpenClaw agent per agent** (`NAME-worker`), sharing the home
+  folder, with a smaller tool set (files, web, browser, memory recall, `job_finish`) and a
+  fresh session per run (POC 4). Its context is the worker preamble plus the agent's
+  standing files; it never sees the main transcript, and its sessions are kept out of the
+  memory loops.
+- **Tool names use underscores** (`cron_list`, `job_finish`, `proactivity_select`):
+  OpenClaw tool names can't contain Muse's dots.
+- **Catch-up:** a job missed while the platform was down runs once, not once per missed
+  slot; a run left `running` by a crash is marked `requeued_after_restart` and its job
+  runs again on the next tick. Editing a job's instructions keeps its next slot; changing
+  its schedule recomputes it.
+- **Proactivity candidates** come in through the runner's API (`anamnesis propose` for
+  now). Objectives, goals and job results will feed it as they gain handoffs. A research
+  worker checks each candidate and reports an edition; the platform drops what it says is
+  no longer true, marks stale items, and holds editions during quiet hours.
+- **The daily cap is enforced in `proactivity_select`**: a send past the cap is recorded
+  as a skip with the override reason, so the agent sees it and the record shows why.
+- **Hooks (polling scripts) wait for the sandbox (M5).** They're agent-written code; until
+  `exec` runs in a sandbox, they'd run on the host.
+- **Owner-session check** (Muse skips heartbeats when it can't confirm the owner's session)
+  is not built: the web chat has no such state yet. Revisit with messaging channels.
+
 ## 2026-12-06 · Memory loops (M3): how the first version differs from the design
 
 - **Store: SQLite per agent, not Postgres.** `agents/NAME/anamnesis.db` (schema in

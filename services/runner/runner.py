@@ -11,6 +11,7 @@ Admin API on 127.0.0.1 (header x-anamnesis-token = ANAMNESIS_RUNNER_TOKEN):
   POST /clock    {"advance_s": n} | {"set": iso} | {"reset": true}
   POST /tick     {"agent": name?}      run whatever is due now, synchronously
   POST /run      {"agent", "objective", "force": bool}
+  POST /proactivity/candidate {"agent", "title", "detail", "priority", "relevant_until", "template", "source"}
 
 Usage: runner.py --port 18791   (environment from `anamnesis up`)
 """
@@ -29,6 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import objectives  # noqa: E402
+import scheduler  # noqa: E402
 from store import Store  # noqa: E402
 
 AGENTS = Path(os.environ.get("ANAMNESIS_AGENTS", HERE.parent.parent / "agents"))
@@ -144,7 +146,25 @@ def run_due(only=None, force_objective=None, force=False):
                     agent.commit(f"objective:{obj.id}", f"objective:{obj.id} at {now.isoformat(timespec='minutes')}")
                 out.append({"agent": name, "objective": obj.id, **result})
                 log(agent=name, objective=obj.id, status=result.get("status"), changed=result.get("changed_steps"))
+            if force_objective:
+                continue
+            # Scheduled jobs, the proactivity pass and the outbox (sections 7 and 10).
+            for step, fn in (("jobs", scheduler.run_due_jobs), ("proactivity", scheduler.run_proactivity), ("outbox", scheduler.deliver_outbox)):
+                try:
+                    r = fn(agent, now)
+                except Exception as e:
+                    r = {"status": "failed", "error": str(e)}
+                    log(agent=name, step=step, error=traceback.format_exc()[-2000:])
+                if r:
+                    out.append({"agent": name, step: r})
+                    log(agent=name, step=step, result=r)
     return out
+
+
+def reconcile():
+    now = CLOCK.now()
+    for name in agent_names():
+        scheduler.reconcile_after_restart(Agent(name), now)
 
 
 def loop(interval):
@@ -203,6 +223,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"now": CLOCK.now().isoformat(), "offset_s": CLOCK.offset()})
         if self.path == "/tick":
             return self.reply(200, {"now": CLOCK.now().isoformat(), "ran": run_due(only=b.get("agent"))})
+        if self.path == "/proactivity/candidate":
+            if b.get("agent") not in agent_names() or not b.get("title"):
+                return self.reply(400, {"error": "agent and title required"})
+            return self.reply(200, {"id": scheduler.add_candidate(Agent(b["agent"]), CLOCK.now(), b)})
         if self.path == "/run":
             return self.reply(200, {"now": CLOCK.now().isoformat(),
                                     "ran": run_due(only=b.get("agent"), force_objective=b.get("objective"), force=bool(b.get("force")))})
@@ -215,6 +239,7 @@ def main():
     ap.add_argument("--interval", type=float, default=float(os.environ.get("ANAMNESIS_RUNNER_INTERVAL", "60")))
     ap.add_argument("--no-loop", action="store_true", help="only run on /tick (tests)")
     a = ap.parse_args()
+    reconcile()
     if not a.no_loop and os.environ.get("ANAMNESIS_RUNNER_LOOP", "1") != "0":
         threading.Thread(target=loop, args=(a.interval,), daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()

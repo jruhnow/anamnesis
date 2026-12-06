@@ -6,7 +6,8 @@ import secrets
 import sqlite3
 from pathlib import Path
 
-SCHEMA = (Path(__file__).resolve().parents[2] / "plugins" / "muse-memory" / "schema.sql").read_text()
+PLUGINS = Path(__file__).resolve().parents[2] / "plugins"
+SCHEMA = (PLUGINS / "muse-memory" / "schema.sql").read_text() + "\n" + (PLUGINS / "muse-scheduler" / "schema.sql").read_text()
 
 
 def iso(t):

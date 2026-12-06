@@ -26,7 +26,13 @@ Design: *Anamnesis: Build Design* (Claude doc). Proofs of concept and test harne
   note and keeps MEMORY.md current; people pages; and nightly dreaming that rewrites the
   alignment synthesis the agent reads every turn.
 
-Not yet: scheduled jobs, proactivity, a shell, connectors, messaging channels. See
+- Scheduled jobs: the agent schedules its own background jobs (`cron_add` and friends);
+  each run is a fresh worker that ends silently unless there's news, which reaches the
+  agent as a handoff it can pass on or drop. A 30-minute heartbeat runs HEARTBEAT.md.
+- Proactivity: prepared items arrive as editions; the agent decides send or skip for
+  each, with quiet hours and a daily cap from PROACTIVE_PREFERENCES.md.
+
+Not yet: a shell and hooks (with the sandbox), connectors, messaging channels. See
 docs/architecture.md.
 
 ## Quick start (Codespaces)
@@ -68,6 +74,7 @@ anamnesis up
 | `anamnesis openclaw ARGS...` | Any OpenClaw command against the platform |
 | `anamnesis tick [NAME]` / `run NAME OBJECTIVE` | Run due background work now / one objective (`memory_upkeep`, `relationships`, `dreaming`) |
 | `anamnesis clock [+2h \| --set ISO \| --reset]` | Move the platform clock (for trying a night in seconds) |
+| `anamnesis propose NAME TITLE [--detail D] [--until ISO]` | Queue a proactivity candidate (for trying the pipeline) |
 
 Agents live in `agents/NAME/` (gitignored): `home/` (the agent's files, its own git
 repo, with `files/` shared with you), `archive/` (import originals), `pending/`. The
@@ -79,4 +86,5 @@ gateway's config, state, logs and `secrets.env` are in `agents/.platform/`.
 bash cli/install-openclaw.sh
 tests/e2e.sh             # about two minutes; uses the stub model, no API key
 tests/scenarios_m3.sh    # memory scenarios S2, S3, S4, S9 on the test clock
+tests/scenarios_m4.sh    # jobs, heartbeat, proactivity, quiet hours, restart (S5, S6, S12)
 ```

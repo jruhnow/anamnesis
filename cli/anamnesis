@@ -36,7 +36,11 @@ PORTS.update(proxy=PORTS["gateway"] + 1, runner=PORTS["gateway"] + 2)
 # Tools every agent gets (M2): its home folder (file tools, confined to it), the web, a browser.
 CORE_TOOLS = ["read", "write", "edit", "apply_patch", "web_fetch", "web_search", "browser", "nothing_to_do",
               # M3: memory recall (muse-memory)
-              "memory_search", "memory_get", "memory_explain", "memory_forget_person"]
+              "memory_search", "memory_get", "memory_explain", "memory_forget_person",
+              # M4: jobs and proactivity (muse-scheduler)
+              "cron_list", "cron_view", "cron_add", "cron_update", "cron_remove", "proactivity_read", "proactivity_select"]
+# Background workers (NAME-worker) get a fresh session per job and a smaller set.
+WORKER_TOOLS = ["read", "write", "edit", "web_fetch", "web_search", "browser", "memory_search", "memory_get", "job_finish"]
 MODEL = {"provider": "anamnesis", "id": "meta-models/Muse-Spark-Open-816B-A42B", "label": "Muse Spark Open",
          "upstream": "https://api.together.xyz/v1", "key_env": "TOGETHER_API_KEY"}
 INJECTED = ["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md", "MEMORY.md",
@@ -118,8 +122,13 @@ def write_config():
     """One gateway config for every agent. Rewritten on new/import/up; agent edits hot-apply."""
     names = all_agents()
     plugins = [str(ROOT / "plugins" / "muse-context"), str(ROOT / "plugins" / "muse-runner"), str(ROOT / "plugins" / "muse-memory"),
+               str(ROOT / "plugins" / "muse-scheduler"),
                str(NODE_MODULES / "@openclaw" / "duckduckgo-plugin")]
-    entries = {n: {"workspace": str(AGENTS / n / "home"), "name": load(AGENTS / n)["display_name"]} for n in names}
+    entries = {}
+    for n in names:
+        home, display = str(AGENTS / n / "home"), load(AGENTS / n)["display_name"]
+        entries[n] = {"workspace": home, "name": display, "tools": {"allow": CORE_TOOLS}}
+        entries[f"{n}-worker"] = {"workspace": home, "name": f"{display} (worker)", "tools": {"allow": WORKER_TOOLS}}
     cfg = {
         "agents": {"defaults": {
             "model": {"primary": f"{MODEL['provider']}/{MODEL['id']}"},
@@ -136,7 +145,7 @@ def write_config():
                         "cost": {"input": 1.25, "output": 4.25, "cacheRead": 0.15, "cacheWrite": 0}}],
         }}},
         "tools": {
-            "allow": CORE_TOOLS,
+            "allow": sorted(set(CORE_TOOLS) | set(WORKER_TOOLS)),
             # File tools reach only the agent's own home folder, which holds files/.
             "fs": {"workspaceOnly": True},
             "web": {"search": {"provider": "duckduckgo"}},
@@ -156,6 +165,7 @@ def write_config():
                                  "config": {"modelLabel": MODEL["label"]}},
                 "muse-runner": {"enabled": True, "hooks": {"allowPromptModification": True, "allowConversationAccess": True}},
                 "muse-memory": {"enabled": True, "hooks": {"allowConversationAccess": True}},
+                "muse-scheduler": {"enabled": True},
                 # OpenClaw's own memory plugin would add a second, different memory_search.
                 "memory-core": {"enabled": False},
                 "browser": {"enabled": True},
@@ -373,6 +383,9 @@ def pid_alive(pidfile):
     try:
         pid = int(pidfile.read_text())
         os.kill(pid, 0)
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists() and stat.read_text().rsplit(")", 1)[-1].split()[0] == "Z":
+            return None  # exited, not yet reaped (containers without an init)
         return pid
     except (OSError, ValueError):
         return None
@@ -437,6 +450,12 @@ def cmd_up(a):
         die("gateway didn't come up; see `anamnesis logs gateway`")
     if started:
         time.sleep(5)  # plugin runtime finishes starting after the route answers
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{PORTS['runner']}/health", timeout=2)
+            break
+        except (urllib.error.URLError, OSError):
+            time.sleep(0.3)
     deliver_pending()
     print(f"Web chat: http://127.0.0.1:{PORTS['gateway']}/  (gateway token: {env['ANAMNESIS_GATEWAY_TOKEN']})")
     print("Agents: " + ", ".join(all_agents()) + ". Pick one under Agents in the web chat.")
@@ -548,9 +567,21 @@ def cmd_clock(a):
 def cmd_tick(a):
     out = runner_call("/tick", {"agent": a.name} if a.name else {})
     for r in out["ran"]:
-        print(f"{r['agent']:12} {r['objective']:16} {r.get('status')}" + (f"  {r.get('reason') or r.get('error') or ''}"))
+        if "objective" in r:
+            print(f"{r['agent']:12} {r['objective']:16} {r.get('status')}" + (f"  {r.get('reason') or r.get('error') or ''}"))
+        else:
+            for step in ("jobs", "proactivity", "outbox"):
+                if step in r:
+                    print(f"{r['agent']:12} {step:16} {json.dumps(r[step])}")
     if not out["ran"]:
         print(f"Nothing due at {out['now']}")
+
+
+def cmd_propose(a):
+    agent_dir(a.name)
+    out = runner_call("/proactivity/candidate", {"agent": a.name, "title": a.title, "detail": a.detail,
+                                                 "priority": a.priority, "relevant_until": a.until, "source": "owner"})
+    print(f"Candidate {out.get('id')} queued for {a.name}'s next proactivity pass")
 
 
 def cmd_run(a):
@@ -580,6 +611,9 @@ def main():
     p = sub.add_parser("clock", help="show or move the platform clock (tests)"); p.add_argument("span", nargs="?")
     p.add_argument("--set"); p.add_argument("--reset", action="store_true"); p.set_defaults(fn=cmd_clock)
     p = sub.add_parser("tick", help="run whatever background work is due now"); p.add_argument("name", nargs="?"); p.set_defaults(fn=cmd_tick)
+    p = sub.add_parser("propose", help="queue a proactivity candidate (testing)"); p.add_argument("name"); p.add_argument("title")
+    p.add_argument("--detail"); p.add_argument("--priority", default="regular", choices=["regular", "high"]); p.add_argument("--until")
+    p.set_defaults(fn=cmd_propose)
     p = sub.add_parser("run", help="run one objective now"); p.add_argument("name")
     p.add_argument("objective", choices=["memory_upkeep", "relationships", "dreaming"]); p.set_defaults(fn=cmd_run)
     a = ap.parse_args()
