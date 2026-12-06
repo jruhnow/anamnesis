@@ -14,6 +14,10 @@ directives in the most recent user or tool message:
 With no directive the reply is "ack <request number>". After a tool result
 with no directive, the reply is "done".
 
+Background calls from the runner (first system line "anamnesis-objective: NAME") get a
+deterministic answer from a small heuristic in objective(), so the memory loops and
+dreaming can be tested end to end without a real model.
+
 Usage: stub_llm.py --port 18999 --log requests.jsonl
 """
 import argparse
@@ -40,8 +44,83 @@ def text_of(content):
     return "\n".join(parts)
 
 
+RELATIONS = r"(?:sister|brother|wife|husband|partner|friend|colleague|boss|daughter|son|mother|father|mom|dad|neighbor)"
+
+
+def words(t):
+    return {w for w in re.findall(r"[a-z]{4,}", t.lower())}
+
+
+def objective(name, data):
+    """Stand-in for the model on background steps. Returns reply text."""
+    if name == "memory_upkeep.extract":
+        claims = []
+        existing = data.get("existing_claims", [])
+        for m in data.get("messages", []):
+            if m["role"] != "user":
+                continue
+            for sent in re.split(r"(?<=[.!])\s+", m["text"]):
+                sent = sent.strip()
+                if not sent or sent.endswith("?") or "[[" in sent or not re.search(r"\b(I|I'm|I've|my|My)\b", sent):
+                    continue
+                about = re.search(r"\b[Mm]y " + RELATIONS + r",? ([A-Z][a-z]+)", sent)
+                kind = "preference" if re.search(r"\b(like|love|prefer|hate|enjoy)\b", sent) else ("person" if about else "fact")
+                c = {"kind": kind, "salience": "high" if re.search(r"remember|important|always|prefer|love", sent) else "medium",
+                     "text": "The person said: " + sent.rstrip("."), "quote": sent, "speaker": "user",
+                     "about": about.group(1) if about else None, "about_type": "person" if about else None,
+                     "source_seqs": [m["seq"]], "same_as": None, "supersedes": None}
+                same = [e for e in existing if e["text"].lower() == c["text"].lower()]
+                if same:
+                    c["same_as"] = same[0]["id"]
+                elif re.search(r"\b(actually|no longer|anymore|instead)\b", sent, re.I) and existing:
+                    best = max(existing, key=lambda e: len(words(e["text"]) & words(sent)))
+                    if words(best["text"]) & words(sent):
+                        c["supersedes"] = best["id"]
+                claims.append(c)
+        if data.get("messages") and "[[bad-quote]]" in json.dumps(data["messages"]):
+            claims.append({"kind": "fact", "salience": "high", "text": "Invented", "quote": "words nobody said", "speaker": "user", "source_seqs": [1]})
+        return json.dumps({"claims": claims})
+    if name == "memory_upkeep.reconcile":
+        lines = data.get("memory_md", "").split("\n")
+        ops = {"add": [], "replace": [], "remove": []}
+        replaced_new = set()
+        for s in data.get("superseded", []):
+            old = [l for l in lines if s["old_id"] in l]
+            if old:
+                ops["replace"].append({"old": old[0], "new": f"- {s['new_text']} ({s['new_id']})"})
+                replaced_new.add(s["new_id"])
+        for c in data.get("new_claims", []):
+            if c["salience"] == "high" and c["id"] not in replaced_new:
+                ops["add"].append(f"- {c['text']} ({c['id']})")
+        return json.dumps(ops)
+    if name == "dreaming.raw":
+        texts = [c["text"] for c in data.get("claims", [])][:5]
+        return "Today I learned: " + "; ".join(texts) if texts else "A quiet day."
+    if name == "dreaming.derived":
+        obs = []
+        for path, body in data.get("daily_notes", {}).items():
+            for line in body.split("\n"):
+                m = re.match(r"(\d+): - \[(\w+)\|(\w+)\] (c_[0-9a-f]{8}) — (.+?) \"", line)
+                if m:
+                    obs.append({"text": m.group(5), "src": f"{path}:{m.group(1)}"})
+        return json.dumps({"observations": obs})
+    if name == "dreaming.synthesis":
+        prev = [l for l in data.get("previous_synthesis", "").split("\n") if l.startswith("- ")]
+        new = [f"- {o['text']} (src: {o['src']})" for o in data.get("observations", [])]
+        uncited = ["- A line with no source"]
+        body = "\n".join(dict.fromkeys(prev + new + uncited))
+        return json.dumps({"markdown": "# Alignment synthesis\n\n## What I know about working with my person\n\n" + body})
+    return json.dumps({})
+
+
 def decide(messages, n):
     last = messages[-1] if messages else {}
+    first = text_of(messages[0].get("content")) if messages else ""
+    m = re.match(r"anamnesis-objective: (\S+)", first)
+    if m:
+        user = text_of(messages[-1].get("content"))
+        blob = re.search(r"```json\n(.*)\n```", user, re.S)
+        return {"text": objective(m.group(1), json.loads(blob.group(1)) if blob else {})}, 0.0
     # Directives can sit in any message after the last assistant turn, because
     # OpenClaw appends a runtime-context carrier after the user's own text.
     tail = []

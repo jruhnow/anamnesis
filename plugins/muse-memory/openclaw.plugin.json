@@ -1,0 +1,8 @@
+{
+  "id": "muse-memory",
+  "name": "Anamnesis memory",
+  "description": "Memory recall tools (search, get, explain, forget a person) over the agent's own store, and the transcript mirror the memory loops read.",
+  "activation": { "onStartup": true },
+  "contracts": { "tools": ["memory_search", "memory_get", "memory_explain", "memory_forget_person"] },
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+}

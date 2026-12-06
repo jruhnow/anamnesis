@@ -9,6 +9,8 @@
   anamnesis event NAME TEXT [--source S] [--reply required|optional]
   anamnesis logs [gateway|proxy|runner|context|events|usage]
   anamnesis openclaw ARGS...                     run any openclaw command against the platform
+  anamnesis tick [NAME] | run NAME OBJECTIVE     run due (or one) background objective(s) now
+  anamnesis clock [+2h | --set ISO | --reset]    move the platform clock (scenario tests)
 
 One OpenClaw gateway serves every agent (docs/decisions.md: shared gateway). It stays up, so
 agents never wait for a cold start. Data lives in agents/ (gitignored):
@@ -32,7 +34,9 @@ OPENCLAW = NODE_MODULES / "openclaw" / "openclaw.mjs"
 PORTS = {"gateway": int(os.environ.get("ANAMNESIS_PORT", "18789"))}
 PORTS.update(proxy=PORTS["gateway"] + 1, runner=PORTS["gateway"] + 2)
 # Tools every agent gets (M2): its home folder (file tools, confined to it), the web, a browser.
-CORE_TOOLS = ["read", "write", "edit", "apply_patch", "web_fetch", "web_search", "browser", "nothing_to_do"]
+CORE_TOOLS = ["read", "write", "edit", "apply_patch", "web_fetch", "web_search", "browser", "nothing_to_do",
+              # M3: memory recall (muse-memory)
+              "memory_search", "memory_get", "memory_explain", "memory_forget_person"]
 MODEL = {"provider": "anamnesis", "id": "meta-models/Muse-Spark-Open-816B-A42B", "label": "Muse Spark Open",
          "upstream": "https://api.together.xyz/v1", "key_env": "TOGETHER_API_KEY"}
 INJECTED = ["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md", "MEMORY.md",
@@ -87,7 +91,7 @@ def platform_env():
     env.update({"OPENCLAW_STATE_DIR": str(PLATFORM / "state"), "OPENCLAW_CONFIG_PATH": str(PLATFORM / "openclaw.json"),
                 "ANAMNESIS_STATE": str(PLATFORM / "state" / "anamnesis"), "ANAMNESIS_AGENTS": str(AGENTS),
                 "OPENCLAW_GATEWAY_TOKEN": env.get("ANAMNESIS_GATEWAY_TOKEN", ""),
-                "OPENCLAW_BROWSER_HEADLESS": "1"})
+                "OPENCLAW_BROWSER_HEADLESS": "1", "ANAMNESIS_PORT": str(PORTS["gateway"])})
     return env
 
 
@@ -113,7 +117,7 @@ def normalize_md(text):
 def write_config():
     """One gateway config for every agent. Rewritten on new/import/up; agent edits hot-apply."""
     names = all_agents()
-    plugins = [str(ROOT / "plugins" / "muse-context"), str(ROOT / "plugins" / "muse-runner"),
+    plugins = [str(ROOT / "plugins" / "muse-context"), str(ROOT / "plugins" / "muse-runner"), str(ROOT / "plugins" / "muse-memory"),
                str(NODE_MODULES / "@openclaw" / "duckduckgo-plugin")]
     entries = {n: {"workspace": str(AGENTS / n / "home"), "name": load(AGENTS / n)["display_name"]} for n in names}
     cfg = {
@@ -151,6 +155,9 @@ def write_config():
                 "muse-context": {"enabled": True, "hooks": {"allowPromptModification": True, "allowConversationAccess": True},
                                  "config": {"modelLabel": MODEL["label"]}},
                 "muse-runner": {"enabled": True, "hooks": {"allowPromptModification": True, "allowConversationAccess": True}},
+                "muse-memory": {"enabled": True, "hooks": {"allowConversationAccess": True}},
+                # OpenClaw's own memory plugin would add a second, different memory_search.
+                "memory-core": {"enabled": False},
                 "browser": {"enabled": True},
                 "duckduckgo": {"enabled": True, "config": {"webSearch": {"safeSearch": "moderate"}}},
             },
@@ -508,6 +515,50 @@ def cmd_logs(a):
     print(p.read_text()[-8000:] if p.exists() else f"(no {f} yet)")
 
 
+def runner_call(path, body=None):
+    env = platform_env()
+    req = urllib.request.Request(f"http://127.0.0.1:{PORTS['runner']}{path}", method="POST" if body is not None else "GET",
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"x-anamnesis-token": env["ANAMNESIS_RUNNER_TOKEN"], "content-type": "application/json"})
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=1800))
+    except (urllib.error.URLError, OSError) as e:
+        die(f"runner not reachable ({e}); is the platform up?")
+
+
+def parse_span(text):
+    m = re.fullmatch(r"\+?(\d+(?:\.\d+)?)([smhd])", text)
+    if not m:
+        die("use a span like +30m, +2h or +1d")
+    return float(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def cmd_clock(a):
+    if a.reset:
+        out = runner_call("/clock", {"reset": True})
+    elif a.set:
+        out = runner_call("/clock", {"set": a.set})
+    elif a.span:
+        out = runner_call("/clock", {"advance_s": parse_span(a.span)})
+    else:
+        out = runner_call("/clock")
+    print(f"Platform clock: {out['now']} (offset {out['offset_s']:+.0f} s)")
+
+
+def cmd_tick(a):
+    out = runner_call("/tick", {"agent": a.name} if a.name else {})
+    for r in out["ran"]:
+        print(f"{r['agent']:12} {r['objective']:16} {r.get('status')}" + (f"  {r.get('reason') or r.get('error') or ''}"))
+    if not out["ran"]:
+        print(f"Nothing due at {out['now']}")
+
+
+def cmd_run(a):
+    agent_dir(a.name)
+    out = runner_call("/run", {"agent": a.name, "objective": a.objective, "force": True})
+    print(json.dumps(out["ran"], indent=2))
+
+
 def cmd_openclaw(a):
     os.execvpe("node", ["node", str(OPENCLAW), *a.args], platform_env())
 
@@ -526,6 +577,11 @@ def main():
     p = sub.add_parser("logs")
     p.add_argument("which", nargs="?", default="gateway", choices=["gateway", "proxy", "runner", "usage", "context", "events"]); p.set_defaults(fn=cmd_logs)
     p = sub.add_parser("openclaw"); p.add_argument("args", nargs=argparse.REMAINDER); p.set_defaults(fn=cmd_openclaw)
+    p = sub.add_parser("clock", help="show or move the platform clock (tests)"); p.add_argument("span", nargs="?")
+    p.add_argument("--set"); p.add_argument("--reset", action="store_true"); p.set_defaults(fn=cmd_clock)
+    p = sub.add_parser("tick", help="run whatever background work is due now"); p.add_argument("name", nargs="?"); p.set_defaults(fn=cmd_tick)
+    p = sub.add_parser("run", help="run one objective now"); p.add_argument("name")
+    p.add_argument("objective", choices=["memory_upkeep", "relationships", "dreaming"]); p.set_defaults(fn=cmd_run)
     a = ap.parse_args()
     a.fn(a)
 

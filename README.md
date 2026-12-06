@@ -21,8 +21,13 @@ Design: *Anamnesis: Build Design* (Claude doc). Proofs of concept and test harne
 - Background events (briefings, handoffs, file changes) reach the model with the
   developer role, signed so the owner's own text can't pose as one.
 
-Not yet: scheduled jobs, memory upkeep and dreaming, proactivity, a shell, connectors,
-messaging channels. See docs/architecture.md.
+- Memory: recall tools (`memory_search`, `memory_get`, `memory_explain`,
+  `memory_forget_person`); an hourly upkeep pass that records verified claims in the day's
+  note and keeps MEMORY.md current; people pages; and nightly dreaming that rewrites the
+  alignment synthesis the agent reads every turn.
+
+Not yet: scheduled jobs, proactivity, a shell, connectors, messaging channels. See
+docs/architecture.md.
 
 ## Quick start (Codespaces)
 
@@ -61,6 +66,8 @@ anamnesis up
 | `anamnesis event NAME TEXT [--reply required]` | Send a background event to one agent |
 | `anamnesis logs [gateway\|proxy\|runner\|usage\|context\|events]` | Recent logs; `usage` shows tokens and cache hits |
 | `anamnesis openclaw ARGS...` | Any OpenClaw command against the platform |
+| `anamnesis tick [NAME]` / `run NAME OBJECTIVE` | Run due background work now / one objective (`memory_upkeep`, `relationships`, `dreaming`) |
+| `anamnesis clock [+2h \| --set ISO \| --reset]` | Move the platform clock (for trying a night in seconds) |
 
 Agents live in `agents/NAME/` (gitignored): `home/` (the agent's files, its own git
 repo, with `files/` shared with you), `archive/` (import originals), `pending/`. The
@@ -70,5 +77,6 @@ gateway's config, state, logs and `secrets.env` are in `agents/.platform/`.
 
 ```bash
 bash cli/install-openclaw.sh
-tests/e2e.sh        # about a minute; uses the stub model, no API key
+tests/e2e.sh             # about two minutes; uses the stub model, no API key
+tests/scenarios_m3.sh    # memory scenarios S2, S3, S4, S9 on the test clock
 ```
