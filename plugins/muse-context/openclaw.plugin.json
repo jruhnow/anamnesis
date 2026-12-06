@@ -1,0 +1,14 @@
+{
+  "id": "muse-context",
+  "name": "Anamnesis context",
+  "description": "Builds Muse's call order as a frozen system prompt per session and tells the agent when an injected file changes.",
+  "activation": { "onStartup": true },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "agentName": { "type": "string" },
+      "modelLabel": { "type": "string" }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  // Codespaces / devcontainer for Anamnesis. OpenClaw 2026.12.3 needs Node 24.16+.
+  "name": "anamnesis",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "24" },
+    "ghcr.io/devcontainers/features/python:1": { "version": "3.12" }
+  },
+  "postCreateCommand": "bash cli/install-openclaw.sh",
+  "containerEnv": { "PATH": "${containerWorkspaceFolder}/cli:${containerEnv:PATH}" },
+  "forwardPorts": [18789],
+  "portsAttributes": { "18789": { "label": "Agent web chat", "onAutoForward": "notify" } },
+  // Add TOGETHER_API_KEY as a Codespaces secret for this repo; restart the codespace after.
+  "secrets": { "TOGETHER_API_KEY": { "description": "Together AI key for Muse Spark Open" } }
+}
