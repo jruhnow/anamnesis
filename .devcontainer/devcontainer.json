@@ -3,11 +3,14 @@
   "name": "anamnesis",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
   "features": {
-    "ghcr.io/devcontainers/features/node:1": { "version": "24" },
-    "ghcr.io/devcontainers/features/python:1": { "version": "3.12" }
+    "ghcr.io/devcontainers/features/node:1": { "version": "24" }
   },
-  "postCreateCommand": "bash cli/install-openclaw.sh",
-  "containerEnv": { "PATH": "${containerWorkspaceFolder}/cli:${containerEnv:PATH}" },
+  // Ubuntu 24.04's own Python 3.12 is enough; the python feature compiled Python from
+  // source (about 5 minutes) for nothing.
+  "postCreateCommand": "sudo apt-get update -qq && sudo apt-get install -y -qq python3 python3-yaml && bash cli/install-openclaw.sh",
+  // remoteEnv, not containerEnv: containerEnv can't read the image's PATH, so it replaced
+  // PATH with just cli/ and the container couldn't find cat or sleep on start.
+  "remoteEnv": { "PATH": "${containerWorkspaceFolder}/cli:${containerEnv:PATH}" },
   "forwardPorts": [18789],
   "portsAttributes": { "18789": { "label": "Agent web chat", "onAutoForward": "notify" } },
   // Add TOGETHER_API_KEY as a Codespaces secret for this repo; restart the codespace after.
