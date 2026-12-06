@@ -447,10 +447,29 @@ def wait_for_route(timeout=300):
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 return True
+            if e.code == 404 and plugin_load_problems():
+                return False  # gateway is up, but our plugin was refused
         except (urllib.error.URLError, OSError):
             pass
         time.sleep(1)
     return False
+
+
+def fix_permissions():
+    """OpenClaw refuses to load a plugin from a world-writable path. Codespaces checks files
+    out world-writable (umask 000), so clear the world-write bit on our plugins and the
+    installed OpenClaw packages before every start."""
+    for root in (ROOT / "plugins", NODE_MODULES / "@openclaw", NODE_MODULES / "openclaw", PLATFORM):
+        if root.exists():
+            subprocess.run(["chmod", "-R", "o-w", str(root)], capture_output=True)
+
+
+def plugin_load_problems():
+    log = PLATFORM / "logs" / "gateway.log"
+    if not log.exists():
+        return []
+    lines = [l for l in log.read_text(errors="replace").splitlines()[-3000:] if "blocked plugin candidate" in l or "plugin load failed" in l.lower()]
+    return lines[-5:]
 
 
 def spawn(name, argv, env, cwd=None):
@@ -459,7 +478,7 @@ def spawn(name, argv, env, cwd=None):
     logs = PLATFORM / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     p = subprocess.Popen(argv, env=env, cwd=cwd, stdout=open(logs / f"{name}.log", "a"), stderr=subprocess.STDOUT,
-                         start_new_session=True)
+                         start_new_session=True, preexec_fn=lambda: os.umask(0o022))
     (PLATFORM / f"{name}.pid").write_text(str(p.pid))
     return True
 
@@ -474,6 +493,7 @@ def cmd_up(a):
     if upstream == MODEL["upstream"] and not env.get(MODEL["key_env"]):
         die(f"set {MODEL['key_env']} first (e.g. read -s {MODEL['key_env']} && export {MODEL['key_env']})")
     write_config()
+    fix_permissions()
     spawn("proxy", [sys.executable, str(ROOT / "services" / "llm-proxy" / "proxy.py"), "--port", str(PORTS["proxy"]),
                     "--upstream", upstream, "--key-env", MODEL["key_env"], "--log", str(PLATFORM / "logs" / "usage.jsonl")], env)
     vault = PLATFORM / "vault.json"
@@ -490,6 +510,10 @@ def cmd_up(a):
         spawn("runner", [sys.executable, str(runner), "--port", str(PORTS["runner"])], env)
     print(("Starting" if started else "Checking") + f" the platform on port {PORTS['gateway']}...", flush=True)
     if not wait_for_route():
+        problems = plugin_load_problems()
+        if problems:
+            die("the gateway is up but didn't load the Anamnesis plugins:\n  " + "\n  ".join(problems)
+                + "\nRun `anamnesis down`, then `anamnesis up` again (it fixes file permissions on start).")
         die("gateway didn't come up; see `anamnesis logs gateway`")
     if started:
         time.sleep(5)  # plugin runtime finishes starting after the route answers
