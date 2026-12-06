@@ -47,18 +47,49 @@ WORKER_TOOLS = ["read", "write", "edit", "web_fetch", "web_search", "browser", "
 SANDBOX_TOOLS = ["exec", "process"]
 
 
-def sandbox_available():
+def sandbox_available(explain=False):
+    """True when agents' commands can run in OpenClaw's Docker sandbox.
+
+    Needs a Docker daemon. When the platform itself runs in a container (a Codespace), that
+    daemon must also be able to see this container, because OpenClaw maps the agents'
+    folders to the host paths behind it: that works with docker-outside-of-docker and not
+    with docker-in-docker, whose daemon is a separate world. Without it, the sandbox is off
+    and agents get no shell, rather than every turn failing."""
+    why = None
     if os.environ.get("ANAMNESIS_SANDBOX", "auto") == "off":
-        return False
-    return subprocess.run(["docker", "info"], capture_output=True).returncode == 0 if shutil.which("docker") else False
+        why = "turned off (ANAMNESIS_SANDBOX=off)"
+    elif not shutil.which("docker") or subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
+        why = "no Docker daemon"
+    elif in_container() and not docker_sees_self():
+        why = ("this container runs its own Docker (docker-in-docker), which can't see the folders behind it; "
+               "use the docker-outside-of-docker devcontainer feature")
+    if explain:
+        return why
+    return why is None
+
+
+def in_container():
+    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        return True
+    return bool(re.search(r"/containers/[0-9a-f]{64}/(hosts|hostname|resolv\.conf)", Path("/proc/self/mountinfo").read_text()))
+
+
+def docker_sees_self():
+    """Same identity check OpenClaw makes before mapping sandbox mounts."""
+    ids = re.findall(r"/containers/([0-9a-f]{64})/(?:hosts|hostname|resolv\.conf)", Path("/proc/self/mountinfo").read_text())
+    for cid in dict.fromkeys(ids + [os.uname().nodename]):
+        r = subprocess.run(["docker", "inspect", "--type", "container", "--format", "{{.Id}}", cid], capture_output=True, text=True)
+        if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{64}", r.stdout.strip()):
+            return True
+    return False
+
+
 MODEL = {"provider": "anamnesis", "id": "meta-models/Muse-Spark-Open-816B-A42B", "label": "Muse Spark Open",
          "upstream": "https://api.together.xyz/v1", "key_env": "TOGETHER_API_KEY"}
 INJECTED = ["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md", "MEMORY.md",
             "memory/people/INDEX.md", "memory/groups/INDEX.md", "dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md"]
 # Parts of a Muse home folder that belong to Meta's platform, not to the agent.
 SKIP_FROM_MUSE = {"docs", "config", ".cache", ".npm", ".local", "node_modules", "skills", ".hatch"}
-
-
 def die(msg):
     print(f"anamnesis: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -199,7 +230,7 @@ def write_config():
                 "muse-runner": {"enabled": True, "hooks": {"allowPromptModification": True, "allowConversationAccess": True}},
                 "muse-memory": {"enabled": True, "hooks": {"allowConversationAccess": True}},
                 "muse-scheduler": {"enabled": True},
-                "muse-guard": {"enabled": True},
+                "muse-guard": {"enabled": True, "hooks": {"allowConversationAccess": True}},
                 # OpenClaw's own memory plugin would add a second, different memory_search.
                 "memory-core": {"enabled": False},
                 "browser": {"enabled": True},
@@ -456,19 +487,19 @@ def wait_for_route(timeout=300):
 
 
 def fix_permissions():
-    """OpenClaw refuses to load a plugin from a world-writable path. Codespaces checks files
-    out world-writable (umask 000), so clear the world-write bit on our plugins and the
-    installed OpenClaw packages before every start."""
+    """OpenClaw refuses plugins, and its own state folder, when they're writable by group or
+    others. Codespaces creates files that way (umask 000), so clear those bits on our
+    plugins, the installed OpenClaw packages and the platform folder before every start."""
     for root in (ROOT / "plugins", NODE_MODULES / "@openclaw", NODE_MODULES / "openclaw", PLATFORM):
         if root.exists():
-            subprocess.run(["chmod", "-R", "o-w", str(root)], capture_output=True)
+            subprocess.run(["chmod", "-R", "go-w", str(root)], capture_output=True)
 
 
 def plugin_load_problems():
     log = PLATFORM / "logs" / "gateway.log"
     if not log.exists():
         return []
-    lines = [l for l in log.read_text(errors="replace").splitlines()[-3000:] if "blocked plugin candidate" in l or "plugin load failed" in l.lower()]
+    lines = [l for l in log.read_text(errors="replace").splitlines()[-3000:] if "blocked plugin candidate" in l or "failed during load" in l or "plugin load failed" in l.lower()]
     return lines[-5:]
 
 
@@ -502,8 +533,11 @@ def cmd_up(a):
         os.chmod(vault, 0o600)
     spawn("egress", [sys.executable, str(ROOT / "services" / "egress" / "egress.py"), "--port", str(PORTS["egress"]),
                      "--audit", str(PLATFORM / "audit.db"), "--vault", str(vault)], env)
-    if sandbox_available():
+    why = sandbox_available(explain=True)
+    if why is None:
         subprocess.run(["bash", str(ROOT / "services" / "sandbox" / "ensure-image.sh")], check=False)
+    elif why != "turned off (ANAMNESIS_SANDBOX=off)":
+        print(f"Sandbox off: {why}. Agents run without a shell.")
     started = spawn("gateway", ["node", str(OPENCLAW), "gateway", "run", "--port", str(PORTS["gateway"])], gateway_env(), cwd=PLATFORM)
     runner = ROOT / "services" / "runner" / "runner.py"
     if runner.exists():
@@ -584,7 +618,8 @@ def cmd_status(a):
         return
     parts = {n: bool(pid_alive(PLATFORM / f"{n}.pid")) for n in ("gateway", "proxy", "runner", "egress")}
     print("Platform: " + ", ".join(f"{k} {'up' if v else 'down'}" for k, v in parts.items()) + f" (port {PORTS['gateway']})")
-    print("Sandbox: " + ("Docker" + (" with gVisor" if gvisor() else " (runc; gVisor not configured)") if sandbox_available() else "off (no Docker); agents have no shell"))
+    why = sandbox_available(explain=True)
+    print("Sandbox: " + ("Docker" + (" with gVisor" if gvisor() else " (runc; gVisor not configured)") if not why else f"off ({why}); agents have no shell"))
     for n in names:
         meta = load(AGENTS / n)
         pending = len(list((AGENTS / n / "pending").glob("*.json")))
@@ -724,8 +759,8 @@ def sha256_file(p):
 def cmd_backup(a):
     """One archive with everything needed to bring the platform back: per agent a git bundle
     of the home folder, its shared files, a consistent copy of its store, and its metadata;
-    plus OpenClaw's own state backup (transcripts and sessions). Encrypted with openssl when
-    ANAMNESIS_BACKUP_KEY is set."""
+    plus a consistent copy of OpenClaw's state (transcripts and sessions). Encrypted with
+    openssl when ANAMNESIS_BACKUP_KEY is set."""
     import sqlite3, tarfile
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(a.out or (ROOT / "backups")).resolve()
@@ -755,10 +790,7 @@ def cmd_backup(a):
         for f in ("secrets.env", "vault.json", "audit.db"):
             if (PLATFORM / f).exists():
                 shutil.copy2(PLATFORM / f, plat / f)
-        r = subprocess.run(["node", str(OPENCLAW), "backup", "create", "--output", str(plat), "--no-include-workspace", "--json"],
-                           env=platform_env(), capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"warning: OpenClaw state backup failed ({r.stderr.strip()[-300:]}); agent files and stores are still backed up")
+        copy_state(PLATFORM / "state", plat / "state")
         for p in sorted(root.rglob("*")):
             if p.is_file():
                 manifest["files"][str(p.relative_to(root))] = sha256_file(p)
@@ -776,6 +808,35 @@ def cmd_backup(a):
     print(f"Backup: {archive} ({len(manifest['agents'])} agent(s){', encrypted' if key else ''})")
     if not key:
         print("note: set ANAMNESIS_BACKUP_KEY to encrypt backups; this one holds secrets and memory in plain form")
+
+
+def copy_state(src, dst):
+    """A consistent copy of OpenClaw's state folder (transcripts, sessions) while it runs:
+    SQLite databases through SQLite's backup API, which includes what is still in the WAL;
+    other files as they are. Skips scratch space and the .seal caches, which OpenClaw
+    rebuilds. (OpenClaw's own `backup create` refuses to run when an ancestor folder is
+    group- or world-writable, which a Codespace's /workspaces can be.)"""
+    import sqlite3
+    if not src.exists():
+        return
+    for f in sorted(src.rglob("*")):
+        rel = f.relative_to(src)
+        if not f.is_file() or rel.parts[0] == "tmp" or f.name.endswith(("-wal", "-shm", ".seal", ".lock")):
+            continue
+        out = dst / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if f.suffix in (".sqlite", ".db"):
+            a, b = sqlite3.connect(f"file:{f}?mode=ro", uri=True), sqlite3.connect(out)
+            a.backup(b)
+            b.close(); a.close()
+        else:
+            shutil.copy2(f, out)
+        os.chmod(out, f.stat().st_mode & 0o777)
+    # Folder modes matter too: OpenClaw refuses a credential folder others can read.
+    for d in [src, *sorted(q for q in src.rglob("*") if q.is_dir())]:
+        target = dst / d.relative_to(src)
+        if target.is_dir():
+            os.chmod(target, d.stat().st_mode & 0o777)
 
 
 def OPENCLAW_VERSION():
@@ -799,6 +860,11 @@ def cmd_restore(a):
                             "-pass", "env:ANAMNESIS_BACKUP_KEY"], check=True)
         with tarfile.open(tar_path) as t:
             t.extractall(tmp, filter="data")
+            # The "data" filter drops folder modes; private folders (OpenClaw's credentials)
+            # must come back private.
+            for m in t.getmembers():
+                if m.isdir():
+                    os.chmod(Path(tmp) / m.name, m.mode & 0o755)
         root = next(Path(tmp).glob("anamnesis-*/"))
         manifest = json.loads((root / "manifest.json").read_text())
         bad = [f for f, h in manifest["files"].items() if sha256_file(root / f) != h]
@@ -827,19 +893,8 @@ def cmd_restore(a):
                 shutil.copy2(root / "platform" / f, PLATFORM / f)
                 if f != "audit.db":
                     os.chmod(PLATFORM / f, 0o600)
-        oc = sorted((root / "platform").glob("*openclaw-backup*.tar.gz"))
-        if oc:
-            r = subprocess.run(["node", str(OPENCLAW), "backup", "restore", str(oc[0]), "--target", str(PLATFORM / "state-restored"), "--json"],
-                               env=platform_env(), capture_output=True, text=True)
-            restored = PLATFORM / "state-restored"
-            # OpenClaw restores files under payload/posix/<their original absolute path>.
-            found = [q for q in restored.rglob("state") if q.parent.name == ".platform" and (q / "agents").is_dir()] if r.returncode == 0 else []
-            if found and not (PLATFORM / "state").exists():
-                shutil.move(str(found[0]), str(PLATFORM / "state"))
-            else:
-                print(f"warning: OpenClaw state not restored ({(r.stderr or 'layout not recognized').strip()[-300:]}); "
-                      "transcripts start fresh, memory and files are intact")
-            shutil.rmtree(restored, ignore_errors=True)
+        if (root / "platform" / "state").exists() and not (PLATFORM / "state").exists():
+            shutil.copytree(root / "platform" / "state", PLATFORM / "state")
     write_config()
     print(f"Restored {len(manifest['agents'])} agent(s) from {src.name} into {AGENTS}. Start with: anamnesis up")
 
@@ -849,6 +904,7 @@ def cmd_openclaw(a):
 
 
 def main():
+    os.umask(0o022)  # Codespaces shells run with umask 000; OpenClaw rejects group/world-writable state
     ap = argparse.ArgumentParser(prog="anamnesis", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("new"); p.add_argument("name"); p.add_argument("--display-name"); p.add_argument("--person")

@@ -42,8 +42,10 @@ docs/architecture.md.
 
 ## Quick start (Codespaces)
 
-1. Open the repo in a codespace. The devcontainer installs Node 24, Docker (for the
-   sandbox) and the pinned OpenClaw (`2026.12.3`), and puts `anamnesis` on the PATH.
+1. Open the repo in a codespace. The devcontainer installs Node 24, the Docker CLI (it
+   uses the Codespace's own Docker, for the sandbox) and the pinned OpenClaw
+   (`2026.12.3`), and puts `anamnesis` on the PATH. A codespace made before Dec 6 needs
+   **Codespaces: Rebuild Container** to pick this up.
 2. Add `TOGETHER_API_KEY` as a Codespaces secret for this repo and restart the codespace,
    or in a terminal: `read -s TOGETHER_API_KEY && export TOGETHER_API_KEY`.
 3. Create and start an agent:
@@ -95,4 +97,5 @@ tests/e2e.sh             # about two minutes; uses the stub model, no API key
 tests/scenarios_m3.sh    # memory scenarios S2, S3, S4, S9 on the test clock
 tests/scenarios_m4.sh    # jobs, heartbeat, proactivity, quiet hours, restart (S5, S6, S12)
 tests/scenarios_m5.sh    # sandbox, approvals, injection, egress, secrets, restore (S10, S11, S13)
+tests/codespace_sim.sh   # all of the above inside a Codespace-like container (needs Docker)
 ```

@@ -2,6 +2,29 @@
 
 Newest first. Earlier decisions (M0) are in anamnesis-experiments/docs/decisions.md.
 
+## 2026-12-06 · Codespaces: Docker from outside the container, and test there
+
+The first real Codespace run failed three ways that runs on a plain host can't show:
+
+- **Plugins refused.** Codespaces creates files world-writable (umask 000), and OpenClaw
+  won't load a plugin, or use a state folder, that group or others can write. The CLI now
+  sets umask 022 and clears those bits on our plugins, the installed packages and the
+  platform folder before every start.
+- **Sandbox can't map folders under docker-in-docker.** When the gateway runs in a
+  container, OpenClaw finds that container through Docker and maps the agents' folders
+  to the host paths behind it. A docker-in-docker daemon is a separate world that can't
+  see the Codespace's container, so every sandboxed turn failed. The devcontainer now
+  uses docker-outside-of-docker (the Codespace's own Docker). If the platform finds
+  itself in a container whose Docker can't see it, it turns the sandbox off and says
+  why, so agents work without a shell instead of failing.
+- **The minimal stand-in sandbox image** assumed root; commands run as the home folder's
+  owner, so `/tmp` must be world-writable, and OpenClaw provisions the sandbox with git.
+
+`tests/codespace_sim.sh` now runs every suite the way a Codespace does: inside a
+container, as uid 1000, with a world-writable checkout and umask 000, after a fresh
+install, with Docker reached through the host socket (`CS_SIM_DOCKER=dood`) or a daemon
+of its own (`dind`). It must pass in both modes before pushing.
+
 ## 2026-12-06 · Hardening (M5): first-version choices
 
 - **Sandbox: OpenClaw's Docker backend, on whenever Docker runs.** Every agent and
