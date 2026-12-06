@@ -2,7 +2,29 @@
 
 Newest first. Earlier decisions (M0) are in anamnesis-experiments/docs/decisions.md.
 
-## 2026-12-06 · Open: on-demand agents
+## 2026-12-06 · First tools: a shared folder, the web and a browser (M2)
+
+Every agent gets OpenClaw's file tools confined to its home folder
+(`tools.fs.workspaceOnly`), with `files/` as the folder it shares with its person
+(not versioned in the home's git), plus `web_fetch`, `web_search` (DuckDuckGo, no key) and
+the `browser` tool (headless Chromium, agent-only profile). No shell yet: `exec` waits for
+the sandbox in M5, because without it commands run on the host. An explicit
+`browser.ssrfPolicy` blocks private addresses, so the browser can't reach the gateway or
+the model proxy on loopback. Tool Search is off while the set is this small.
+
+## 2026-12-06 · One shared gateway for all agents (replaces one gateway per agent)
+
+OpenClaw runs many isolated agents in one gateway process, each with its own workspace,
+transcripts and auth. Measured with the stub model: boot about 12 s warm (about 22 s on
+the very first run); idle memory 1.9 GB for 1 agent, 2.0 GB for 10, 2.1 GB for 25, so
+about 6 MB per extra agent. The gateway stays up, so an agent never waits on a cold start;
+the 12 s only happens on a gateway restart (upgrade, crash), where the chat shows the
+agent as busy. This closes the "on-demand agents" question below. Trade-off: agents share
+one process, so a crash or a bad plugin affects all of them; the context plugin now reads
+each agent's name from `agents/NAME/agent.json`; per-agent sandboxes come with M5. Agents
+created while the platform runs are hot-applied (`agents.ownership: "explicit"`).
+
+## 2026-12-06 · Superseded: on-demand agents
 
 Muse appears to start each agent's VM only when needed. OpenClaw has no built-in
 "always-on front, agents wake on demand" mode: one gateway serves one install, its web
@@ -12,7 +34,7 @@ Measured: about 20 s cold start and about 2 GB idle memory per gateway. Candidat
 always-on Anamnesis front (web chat entry, scheduler, wake on message or due job, stop
 after idle) in front of per-agent gateways. Not decided.
 
-## 2026-12-06 · Each agent is its own gateway, started by the CLI
+## 2026-12-06 · Superseded: each agent is its own gateway, started by the CLI
 
 One OpenClaw gateway and one model proxy per agent, as local processes. Keeps agents
 isolated (files, transcripts, secrets) and matches Muse's one-VM-per-agent shape. Docker

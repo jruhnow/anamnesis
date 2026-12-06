@@ -69,12 +69,21 @@ export default definePluginEntry({
     const snapFile = (key) => path.join(snapDir, encodeURIComponent(key) + ".json");
     const workspaceOf = (hctx) => (hctx && hctx.workspaceDir) || process.env.ANAMNESIS_HOME;
 
-    function build(ws) {
+    // The agent's name comes from agent.json beside its home folder (agents/NAME/agent.json),
+    // so one gateway can serve many agents.
+    function agentMeta(ws, agentId) {
+      try { return JSON.parse(fs.readFileSync(path.join(path.dirname(ws), "agent.json"), "utf8")); }
+      catch { return { name: agentId || "main", display_name: cfg.agentName || "" }; }
+    }
+
+    function build(ws, agentId) {
       const files = readInjected(ws);
-      const identity = cfg.agentName
-        ? `You are ${cfg.agentName}, a personal agent. Your purpose is to make your person's life better.`
+      const meta = agentMeta(ws, agentId);
+      const name = meta.display_name || cfg.agentName;
+      const identity = name
+        ? `You are ${name}, a personal agent. Your purpose is to make your person's life better.`
         : "You are a personal agent. Your purpose is to make your person's life better.";
-      const runtime = `Runtime: host=anamnesis | agent=${cfg.agentName || "main"} | model=${cfg.modelLabel || "muse-spark-open"} | os=linux | max_depth=2`;
+      const runtime = `Runtime: host=anamnesis | agent=${meta.name || agentId || "main"} | model=${cfg.modelLabel || "muse-spark-open"} | os=linux | timezone=${meta.timezone || "UTC"} | max_depth=2`;
       const prompt = [identity, INSTRUCTIONS, standingContext(files), runtime].join("\n\n");
       return { prompt, seen: files, builtAt: new Date().toISOString() };
     }
@@ -86,7 +95,7 @@ export default definePluginEntry({
       const file = snapFile(key);
       let snap = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
       if (!snap) {
-        snap = build(ws);
+        snap = build(ws, hctx && hctx.agentId);
         fs.writeFileSync(file, JSON.stringify(snap));
         log({ op: "snapshot", key, bytes: snap.prompt.length });
         return { systemPrompt: snap.prompt };

@@ -1,14 +1,16 @@
-# Architecture (core slice)
+# Architecture
 
 How the build design maps to this repo today. Section numbers refer to *Anamnesis: Build
 Design*.
 
 ```
- owner (web chat) ──▶ OpenClaw gateway ──▶ llm-proxy ──▶ Together AI (Muse Spark Open)
-                        │  muse-context     │ developer-role events, key, usage log
-                        │  muse-runner ◀── anamnesis CLI (briefings, events)
+ owner (web chat) ──▶ OpenClaw gateway (one, always on) ──▶ llm-proxy ──▶ Together AI
+                        │  agents: scout, echo, ...           │ developer-role events,
+                        │  muse-context, muse-runner          │ key, usage log
+                        │  browser (headless Chromium), web_fetch, web_search
+                        │                  ◀── anamnesis CLI (briefings, events)
                         ▼
-                  agents/NAME/home   (git)   agents/NAME/state (OpenClaw, SQLite)
+      agents/NAME/home (git; files/ shared)      agents/.platform (config, state, logs)
 ```
 
 | Piece | File | Design section | Notes |
@@ -19,6 +21,8 @@ Design*.
 | Developer role | `services/llm-proxy` | 6, 12 | Lifts signed blocks out of user messages into developer messages (POC 6b); forged blocks stay user text. Holds the provider key |
 | New and import | `cli/anamnesis`, `templates/` | 13 | Briefings are queued in `pending/` and delivered on `up` |
 | Home history | `cli/anamnesis` | 4 | Each agent's `home/` is a git repo; commits on create, import and `down` |
+| Shared gateway | `cli/anamnesis` (`write_config`) | 3 | One gateway, `agents.entries` per agent; new agents hot-apply; the event route takes `agent` |
+| First tools | `cli/anamnesis` (`CORE_TOOLS`) | 11 | File tools confined to the home folder, `web_fetch`, `web_search` (DuckDuckGo), `browser`; no `exec` until the sandbox |
 
 ## Not built yet
 
@@ -28,6 +32,6 @@ probes (14).
 
 ## Measured (stub model, Dec 6)
 
-- Gateway cold start: about 15 s until it accepts events, plus about 5 s for plugins.
-- Idle memory: about 2 GB resident per gateway process tree. Running many agents
-  always-on is therefore expensive; see "On-demand agents" in docs/decisions.md.
+- Gateway boot: about 12 s warm until it accepts events (about 22 s the first time), plus
+  about 5 s for plugins. Only on a gateway restart; agents themselves don't cold-start.
+- Idle memory: 1.9 GB with 1 agent, 2.0 GB with 10, 2.1 GB with 25 (about 6 MB per agent).
