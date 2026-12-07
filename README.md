@@ -42,7 +42,8 @@ docs/architecture.md.
 
 ## Quick start (your own machine)
 
-Needs git, Node 24.16+, Python 3.11+ with PyYAML, and a Together AI key. Docker is
+Needs git, Node 24.16+, Python 3.11+ with PyYAML, and a Together AI or Fireworks key
+(`TOGETHER_API_KEY` or `FIREWORKS_API_KEY`; `ANAMNESIS_PROVIDER` picks one if both are set). Docker is
 optional: with it running, agents get a sandboxed shell; without it, they have none.
 Chrome or Chromium is used for the browser tool (installed if missing).
 

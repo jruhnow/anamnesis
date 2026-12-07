@@ -2,6 +2,14 @@
 
 Newest first. Earlier decisions (M0) are in anamnesis-experiments/docs/decisions.md.
 
+## 2026-12-07 · Muse Spark Open from Together or Fireworks
+
+The platform takes whichever key is set (`TOGETHER_API_KEY`, `FIREWORKS_API_KEY`;
+Together if both) or `ANAMNESIS_PROVIDER`. Fireworks' model id comes from POC 6's
+config (`accounts/fireworks/models/muse-spark-open`). Not yet run against Fireworks:
+POC 6 stopped there on a billing problem, so the developer role (POC 6b) is only proven
+on Together. If Fireworks rejects it, background events will fail on that host.
+
 ## 2026-12-06 · Codespaces: Docker from outside the container, and test there
 
 The first real Codespace run failed three ways that runs on a plain host can't show:

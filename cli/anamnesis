@@ -91,8 +91,26 @@ def docker_sees_self():
     return False
 
 
-MODEL = {"provider": "anamnesis", "id": "meta-models/Muse-Spark-Open-816B-A42B", "label": "Muse Spark Open",
-         "upstream": "https://api.together.xyz/v1", "key_env": "TOGETHER_API_KEY"}
+# Muse Spark Open, from either host. ANAMNESIS_PROVIDER picks one; otherwise whichever key
+# is set (Together if both). The gateway always talks to our proxy as provider "anamnesis".
+PROVIDERS = {
+    "together": {"id": "meta-models/Muse-Spark-Open-816B-A42B", "upstream": "https://api.together.xyz/v1",
+                 "key_env": "TOGETHER_API_KEY"},
+    "fireworks": {"id": "accounts/fireworks/models/muse-spark-open", "upstream": "https://api.fireworks.ai/inference/v1",
+                  "key_env": "FIREWORKS_API_KEY"},
+}
+
+
+def pick_provider():
+    name = os.environ.get("ANAMNESIS_PROVIDER")
+    if name and name not in PROVIDERS:
+        sys.exit(f"anamnesis: ANAMNESIS_PROVIDER must be one of {', '.join(PROVIDERS)}")
+    if not name:
+        name = next((n for n, p in PROVIDERS.items() if os.environ.get(p["key_env"])), "together")
+    return {"provider": "anamnesis", "host": name, "label": "Muse Spark Open", **PROVIDERS[name]}
+
+
+MODEL = pick_provider()
 INJECTED = ["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md", "MEMORY.md",
             "memory/people/INDEX.md", "memory/groups/INDEX.md", "dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md"]
 # Parts of a Muse home folder that belong to Meta's platform, not to the agent.
@@ -152,7 +170,8 @@ def platform_env():
     env.update({"OPENCLAW_STATE_DIR": str(PLATFORM / "state"), "OPENCLAW_CONFIG_PATH": str(PLATFORM / "openclaw.json"),
                 "ANAMNESIS_STATE": str(PLATFORM / "state" / "anamnesis"), "ANAMNESIS_AGENTS": str(AGENTS),
                 "OPENCLAW_GATEWAY_TOKEN": env.get("ANAMNESIS_GATEWAY_TOKEN", ""),
-                "OPENCLAW_BROWSER_HEADLESS": "1", "ANAMNESIS_PORT": str(PORTS["gateway"])})
+                "OPENCLAW_BROWSER_HEADLESS": "1", "ANAMNESIS_PORT": str(PORTS["gateway"]),
+                "ANAMNESIS_MODEL": MODEL["id"]})
     return env
 
 
@@ -569,7 +588,9 @@ def cmd_up(a):
     env = platform_env()
     upstream = os.environ.get("ANAMNESIS_UPSTREAM", MODEL["upstream"])
     if upstream == MODEL["upstream"] and not env.get(MODEL["key_env"]):
-        die(f"set {MODEL['key_env']} first (e.g. read -s {MODEL['key_env']} && export {MODEL['key_env']})")
+        die("set a model key first: TOGETHER_API_KEY or FIREWORKS_API_KEY "
+            "(e.g. read -s FIREWORKS_API_KEY && export FIREWORKS_API_KEY)")
+    print(f"Model: Muse Spark Open on {MODEL['host'].title()}", flush=True)
     write_config()
     fix_permissions()
     spawn("proxy", [sys.executable, str(ROOT / "services" / "llm-proxy" / "proxy.py"), "--port", str(PORTS["proxy"]),
