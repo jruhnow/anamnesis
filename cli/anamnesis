@@ -71,12 +71,19 @@ def sandbox_available(explain=False):
 def in_container():
     if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
         return True
-    return bool(re.search(r"/containers/[0-9a-f]{64}/(hosts|hostname|resolv\.conf)", Path("/proc/self/mountinfo").read_text()))
+    return bool(re.search(r"/containers/[0-9a-f]{64}/(hosts|hostname|resolv\.conf)", mountinfo()))
+
+
+def mountinfo():
+    try:
+        return Path("/proc/self/mountinfo").read_text()
+    except OSError:  # macOS and other hosts without /proc
+        return ""
 
 
 def docker_sees_self():
     """Same identity check OpenClaw makes before mapping sandbox mounts."""
-    ids = re.findall(r"/containers/([0-9a-f]{64})/(?:hosts|hostname|resolv\.conf)", Path("/proc/self/mountinfo").read_text())
+    ids = re.findall(r"/containers/([0-9a-f]{64})/(?:hosts|hostname|resolv\.conf)", mountinfo())
     for cid in dict.fromkeys(ids + [os.uname().nodename]):
         r = subprocess.run(["docker", "inspect", "--type", "container", "--format", "{{.Id}}", cid], capture_output=True, text=True)
         if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{64}", r.stdout.strip()):
@@ -942,6 +949,8 @@ def cmd_openclaw(a):
 
 
 def main():
+    if sys.version_info < (3, 11):
+        die(f"Python {sys.version.split()[0]}: Anamnesis needs Python 3.11 or newer")
     os.umask(0o022)  # Codespaces shells run with umask 000; OpenClaw rejects group/world-writable state
     ap = argparse.ArgumentParser(prog="anamnesis", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)

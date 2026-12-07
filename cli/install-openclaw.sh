@@ -13,8 +13,10 @@ for p in "$ROOT"/plugins/*/; do ln -sfn "$ROOT/.openclaw/node_modules" "$p/node_
 # OpenClaw won't load plugins from group- or world-writable paths; Codespaces checks out files that way.
 chmod -R go-w "$ROOT/plugins" "$ROOT/.openclaw"
 if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null \
-   && ! ls "$HOME"/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then
+   && ! ls "$HOME"/.cache/ms-playwright/chromium-* "$HOME"/Library/Caches/ms-playwright/chromium-* >/dev/null 2>&1 \
+   && ! ls -d "/Applications/Google Chrome.app" "/Applications/Chromium.app" "/Applications/Brave Browser.app" >/dev/null 2>&1; then
   echo "Installing Chromium for the browser tool..."
-  npx -y playwright@1 install --with-deps chromium || echo "warning: Chromium install failed; the browser tool won't work until one is installed"
+  if [ "$(uname)" = Linux ]; then deps=--with-deps; else deps=; fi
+  npx -y playwright@1 install $deps chromium || echo "warning: Chromium install failed; the browser tool won't work until one is installed"
 fi
 echo "OpenClaw $(node -p "require('$ROOT/.openclaw/node_modules/openclaw/package.json').version") ready"

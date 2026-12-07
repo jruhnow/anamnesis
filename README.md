@@ -40,6 +40,26 @@ Design: *Anamnesis: Build Design* (Claude doc). Proofs of concept and test harne
 Not yet: hooks, connectors, messaging channels, scheduled backups. See
 docs/architecture.md.
 
+## Quick start (your own machine)
+
+Needs git, Node 24.16+, Python 3.11+ with PyYAML, and a Together AI key. Docker is
+optional: with it running, agents get a sandboxed shell; without it, they have none.
+Chrome or Chromium is used for the browser tool (installed if missing).
+
+```bash
+git clone https://github.com/jruhnow/anamnesis && cd anamnesis
+git checkout m5-hardening                  # until the PRs are merged
+python3 -m venv .venv && . .venv/bin/activate && pip install pyyaml
+bash cli/install-openclaw.sh
+export PATH="$PWD/cli:$PATH"
+read -s TOGETHER_API_KEY && export TOGETHER_API_KEY
+anamnesis new scout --person "Jeff"
+anamnesis up
+```
+
+Open http://127.0.0.1:18789/, paste the gateway token `up` printed, and pair the browser
+with `anamnesis openclaw pair <CODE>`. `anamnesis down` stops everything.
+
 ## Quick start (Codespaces)
 
 1. Open the repo in a codespace. The devcontainer installs Node 24, the Docker CLI (it

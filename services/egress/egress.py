@@ -100,7 +100,8 @@ def open_tunnel(host, port):
         resp += chunk
     if b" 200" not in resp.split(b"\r\n", 1)[0]:
         s.close()
-        raise OSError(f"upstream proxy refused: {resp.split(b'\r\n', 1)[0].decode(errors='replace')}")
+        first = resp.split(b"\r\n", 1)[0].decode(errors="replace")
+        raise OSError(f"upstream proxy refused: {first}")
     return s
 
 
