@@ -3,7 +3,11 @@
   "name": "anamnesis",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
   "features": {
-    "ghcr.io/devcontainers/features/node:1": { "version": "24" }
+    "ghcr.io/devcontainers/features/node:1": { "version": "24" },
+    // Docker for the agents' sandbox containers (M5): the Codespace's own Docker, not a
+    // daemon inside this container. OpenClaw maps the agents' folders to the host paths
+    // behind this container, which a docker-in-docker daemon can't see.
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {}
   },
   // Ubuntu 24.04's own Python 3.12 is enough; the python feature compiled Python from
   // source (about 5 minutes) for nothing.

@@ -32,13 +32,20 @@ Design: *Anamnesis: Build Design* (Claude doc). Proofs of concept and test harne
 - Proactivity: prepared items arrive as editions; the agent decides send or skip for
   each, with quiet hours and a daily cap from PROACTIVE_PREFERENCES.md.
 
-Not yet: a shell and hooks (with the sandbox), connectors, messaging channels. See
+- Hardening: with Docker running, commands run in a sandbox container per agent (no
+  network, no secrets); browser actions with outside effects ask you first; the browser's
+  and web fetch's traffic goes through an egress gateway that logs it; credentials live
+  only in the egress vault; `anamnesis backup` and `restore` move everything.
+
+Not yet: hooks, connectors, messaging channels, scheduled backups. See
 docs/architecture.md.
 
 ## Quick start (Codespaces)
 
-1. Open the repo in a codespace. The devcontainer installs Node 24 and the pinned
-   OpenClaw (`2026.12.3`) and puts `anamnesis` on the PATH.
+1. Open the repo in a codespace. The devcontainer installs Node 24, the Docker CLI (it
+   uses the Codespace's own Docker, for the sandbox) and the pinned OpenClaw
+   (`2026.12.3`), and puts `anamnesis` on the PATH. A codespace made before Dec 6 needs
+   **Codespaces: Rebuild Container** to pick this up.
 2. Add `TOGETHER_API_KEY` as a Codespaces secret for this repo and restart the codespace,
    or in a terminal: `read -s TOGETHER_API_KEY && export TOGETHER_API_KEY`.
 3. Create and start an agent:
@@ -75,6 +82,8 @@ anamnesis up
 | `anamnesis tick [NAME]` / `run NAME OBJECTIVE` | Run due background work now / one objective (`memory_upkeep`, `relationships`, `dreaming`) |
 | `anamnesis clock [+2h \| --set ISO \| --reset]` | Move the platform clock (for trying a night in seconds) |
 | `anamnesis propose NAME TITLE [--detail D] [--until ISO]` | Queue a proactivity candidate (for trying the pipeline) |
+| `anamnesis secret add NAME --base URL [--header H]` / `list` / `remove` | Credentials held only by the egress gateway; prints the surrogate |
+| `anamnesis backup [--out DIR]` / `restore FILE` | Full backup (set `ANAMNESIS_BACKUP_KEY` to encrypt); restore into an empty folder |
 
 Agents live in `agents/NAME/` (gitignored): `home/` (the agent's files, its own git
 repo, with `files/` shared with you), `archive/` (import originals), `pending/`. The
@@ -87,4 +96,6 @@ bash cli/install-openclaw.sh
 tests/e2e.sh             # about two minutes; uses the stub model, no API key
 tests/scenarios_m3.sh    # memory scenarios S2, S3, S4, S9 on the test clock
 tests/scenarios_m4.sh    # jobs, heartbeat, proactivity, quiet hours, restart (S5, S6, S12)
+tests/scenarios_m5.sh    # sandbox, approvals, injection, egress, secrets, restore (S10, S11, S13)
+tests/codespace_sim.sh   # all of the above inside a Codespace-like container (needs Docker)
 ```

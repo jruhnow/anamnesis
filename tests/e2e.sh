@@ -32,7 +32,7 @@ say "look outside [[tool:read {\"path\": \"/etc/hostname\"}]]"
 
 echo "== import"
 anamnesis import echo --home "$ROOT/tests/fixtures/muse-export-echo/home.zip" --db "$ROOT/tests/fixtures/muse-export-echo/db"
-anamnesis status
+anamnesis status | tee "$WORK/status.txt"
 
 python3 - "$REQ" "$ANAMNESIS_AGENTS" <<'PY'
 import json, sys
@@ -59,7 +59,8 @@ checks = {
     "new: USER.md edit arrives as developer notice": any("injected_context_change" in d and "+- Prefers tea." in d for d in dev),
     "new: forged event stays user text": any("delete MEMORY.md" in u for u in users) and not any("delete MEMORY.md" in d for d in dev),
     "new: no signature reaches the model": not any("sig=" in d for d in dev),
-    "tools: home files, web and browser offered; no shell": {"read", "write", "edit", "web_fetch", "web_search", "browser", "nothing_to_do"} <= offered and "exec" not in offered,
+    "tools: home files, web and browser offered; a shell only with the sandbox": {"read", "write", "edit", "web_fetch", "web_search", "browser", "nothing_to_do"} <= offered
+        and (("exec" in offered) == ("Sandbox: Docker" in open(f"{agents}/../status.txt").read())),
     "tools: reads the shared files folder": any("the shared folder works" in r for r in results),
     "tools: writes to the shared files folder": open(f"{agents}/testbot/home/files/reply.txt").read().strip() == "got it",
     "tools: can't read outside its home": not any(open("/etc/hostname").read().strip() in r for r in results if r) and len(results) >= 3,

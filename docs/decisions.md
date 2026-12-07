@@ -2,6 +2,70 @@
 
 Newest first. Earlier decisions (M0) are in anamnesis-experiments/docs/decisions.md.
 
+## 2026-12-06 · Codespaces: Docker from outside the container, and test there
+
+The first real Codespace run failed three ways that runs on a plain host can't show:
+
+- **Plugins refused.** Codespaces creates files world-writable (umask 000), and OpenClaw
+  won't load a plugin, or use a state folder, that group or others can write. The CLI now
+  sets umask 022 and clears those bits on our plugins, the installed packages and the
+  platform folder before every start.
+- **Sandbox can't map folders under docker-in-docker.** When the gateway runs in a
+  container, OpenClaw finds that container through Docker and maps the agents' folders
+  to the host paths behind it. A docker-in-docker daemon is a separate world that can't
+  see the Codespace's container, so every sandboxed turn failed. The devcontainer now
+  uses docker-outside-of-docker (the Codespace's own Docker). If the platform finds
+  itself in a container whose Docker can't see it, it turns the sandbox off and says
+  why, so agents work without a shell instead of failing.
+- **The minimal stand-in sandbox image** assumed root; commands run as the home folder's
+  owner, so `/tmp` must be world-writable, and OpenClaw provisions the sandbox with git.
+
+A fourth showed up on a restart with existing state: the gateway's listener answers
+before each agent's database has been inspected and admitted, and a turn sent then fails
+(`AgentDatabaseAdmissionError`). `anamnesis up` now waits for OpenClaw's documented
+readiness endpoint (`/startupz` → `started`) before delivering anything, and retries a
+delivery while an agent is still being admitted.
+
+`tests/codespace_sim.sh` now runs every suite the way a Codespace does: inside a
+container, as uid 1000, with a world-writable checkout and umask 000, after a fresh
+install, with Docker reached through the host socket (`CS_SIM_DOCKER=dood`) or a daemon
+of its own (`dind`). It must pass in both modes before pushing.
+
+## 2026-12-06 · Hardening (M5): first-version choices
+
+- **Sandbox: OpenClaw's Docker backend, on whenever Docker runs.** Every agent and
+  worker turn is sandboxed (`mode: all`, one container per agent): no network, read-only
+  root, all capabilities dropped, 6 GiB and 1.5 CPUs, the home folder mounted read-write,
+  no host environment. Only then do agents get `exec` and `process`. Without Docker they
+  have no shell. `tools.sandbox.tools.allow` repeats our tool list, because a sandboxed
+  turn otherwise falls back to OpenClaw's narrower default set.
+- **gVisor is the Docker daemon's job.** The Docker backend has no runtime setting, so
+  gVisor applies when the daemon's `default-runtime` is `runsc`; `anamnesis status`
+  says which runtime is in use. Not tested here (no `runsc` in the lab).
+- **Container user = the home folder's owner** (OpenClaw's default). Run the platform as
+  a normal user, as a Codespace does, and commands run as that user; a root-owned home
+  (as in our lab) runs them as root.
+- **Approvals use OpenClaw's own prompt** (`before_tool_call` → `requireApproval`), so the
+  model can't fake a yes. Browser clicks, typing, form fills and submits ask the owner;
+  after a run reads external content, a `web_fetch` or browser navigation carrying a query
+  string asks too (the light taint rule). Workers can't be asked, so the guard refuses
+  those actions outright. Where there's no approval surface (CLI and background runs),
+  OpenClaw fails closed. Every request and decision is recorded in the agent's store.
+  The allow path is only exercised from the web chat, by hand.
+- **Egress gateway** (`services/egress`): a forward proxy for the browser and the gateway's
+  web fetches that refuses private destinations, supports per-client allowlists and logs
+  every connection to `agents/.platform/audit.db`; plus `/svc/<name>/` credential
+  injection, where callers hold only a `cred:<uuid>` surrogate scoped to one service. The
+  model key stays in the model proxy, as before. The sandbox has no network at all for
+  now; giving it egress-only network is the next step when a job needs it.
+- **Backups:** `anamnesis backup` writes one archive (per agent: a git bundle of the home,
+  shared files, a consistent copy of the store, metadata; plus OpenClaw's own state
+  backup and the platform's secrets and audit log) with a hash manifest, encrypted with
+  openssl when `ANAMNESIS_BACKUP_KEY` is set. `anamnesis restore` checks every hash and
+  only restores into an empty agents folder. Nightly scheduling and offsite copies
+  (restic) are not built; run it from cron for now.
+- **Hooks** stay unbuilt: they can run in the sandbox now, which is the next piece.
+
 ## 2026-12-06 · Scheduler and proactivity (M4): first-version choices
 
 - **Workers are a second OpenClaw agent per agent** (`NAME-worker`), sharing the home

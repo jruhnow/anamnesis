@@ -10,6 +10,8 @@ if ! have openclaw || ! have @openclaw/duckduckgo-plugin; then
   npm install "openclaw@$VERSION" "@openclaw/duckduckgo-plugin@$VERSION" --prefix "$ROOT/.openclaw" --ignore-scripts --no-audit --no-fund
 fi
 for p in "$ROOT"/plugins/*/; do ln -sfn "$ROOT/.openclaw/node_modules" "$p/node_modules"; done
+# OpenClaw won't load plugins from group- or world-writable paths; Codespaces checks out files that way.
+chmod -R go-w "$ROOT/plugins" "$ROOT/.openclaw"
 if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null \
    && ! ls "$HOME"/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then
   echo "Installing Chromium for the browser tool..."

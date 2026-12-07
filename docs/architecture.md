@@ -9,7 +9,9 @@ Design*.
                         │  muse-context, muse-runner,         │ key, usage log
                         │  muse-memory                        ▲
                         │                  runner (objectives) ┘ (background model calls)
-                        │  browser (headless Chromium), web_fetch, web_search
+                        │  muse-scheduler, muse-guard
+                        │  browser (headless Chromium), web_fetch ──▶ egress ──▶ internet (audited)
+                        │  exec ──▶ sandbox container per agent (no network)
                         │                  ◀── anamnesis CLI (briefings, events)
                         ▼
       agents/NAME/home (git; files/ shared)      agents/.platform (config, state, logs)
@@ -32,13 +34,17 @@ Design*.
 | Jobs and workers | `plugins/muse-scheduler`, `services/runner/scheduler.py`, `/anamnesis/worker` | 7 | Job files in `workspace/cron.d/<bucket>/` (and goals' `crons/`); `cron_*` tools (list before add; changes archived and logged); each due run is a fresh `NAME-worker` session that must call `job_finish`; built-in 30-minute heartbeat skipped without a model call when HEARTBEAT.md is empty |
 | Outbox and handoffs | `services/runner/scheduler.py` | 6, 7 | `notify` becomes a section 6 envelope stored as a developer event in the main session; retries with backoff; the main agent replies or calls `nothing_to_do` |
 | Proactivity | same, plus `proactivity_read` / `proactivity_select` | 10 | Candidates → research worker → edition with notes → handoff; every item needs send or skip with a reason; stale items flagged; quiet hours and the daily cap from PROACTIVE_PREFERENCES.md |
+| Sandbox | `cli/anamnesis` (`write_config`), `services/sandbox` | 12 | OpenClaw Docker backend, one container per agent: no network, read-only root, no capabilities, 6 GiB / 1.5 CPUs, home mounted read-write; `exec` only when it's on |
+| Approvals | `plugins/muse-guard` | 12 | OpenClaw approval prompts for browser actions and tainted requests; workers refused; decisions recorded |
+| Egress and credentials | `services/egress`, `anamnesis secret` | 12 | Forward proxy with private-address refusal, allowlists and an audit log; `/svc/<name>/` swaps surrogates for real credentials |
+| Backup and restore | `anamnesis backup` / `restore` | 4 | One archive with a hash manifest; optional openssl encryption; restore into an empty folder |
 | First tools | `cli/anamnesis` (`CORE_TOOLS`) | 11 | File tools confined to the home folder, `web_fetch`, `web_search` (DuckDuckGo), `browser`; no `exec` until the sandbox |
 
 ## Not built yet
 
-Hooks (11, waiting on the sandbox), connectors (11), sandbox and egress (12), goals
-bookkeeping and the later objectives (9), embeddings and reranking (8), Postgres (4),
-fidelity probes (14).
+Hooks (11), connectors (11), egress-only network for the sandbox (12), scheduled and
+offsite backups (4), goals bookkeeping and the later objectives (9), embeddings and
+reranking (8), Postgres (4), fidelity probes (14).
 
 ## Measured (stub model, Dec 6)
 

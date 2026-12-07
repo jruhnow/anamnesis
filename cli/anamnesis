@@ -11,6 +11,8 @@
   anamnesis openclaw ARGS...                     run any openclaw command against the platform
   anamnesis tick [NAME] | run NAME OBJECTIVE     run due (or one) background objective(s) now
   anamnesis clock [+2h | --set ISO | --reset]    move the platform clock (scenario tests)
+  anamnesis secret add NAME --base URL | list    credentials held only by the egress gateway
+  anamnesis backup [--out DIR] | restore FILE    full backup; restore into an empty agents folder
 
 One OpenClaw gateway serves every agent (docs/decisions.md: shared gateway). It stays up, so
 agents never wait for a cold start. Data lives in agents/ (gitignored):
@@ -23,7 +25,7 @@ agents never wait for a cold start. Data lives in agents/ (gitignored):
 Environment: TOGETHER_API_KEY. ANAMNESIS_UPSTREAM overrides the model URL (tests use the stub).
 """
 import argparse, datetime as dt, hashlib, json, os, re, secrets, shutil, signal, subprocess, sys
-import tempfile, time, urllib.error, urllib.request, zipfile
+import tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,7 +34,7 @@ PLATFORM = AGENTS / ".platform"
 NODE_MODULES = ROOT / ".openclaw" / "node_modules"
 OPENCLAW = NODE_MODULES / "openclaw" / "openclaw.mjs"
 PORTS = {"gateway": int(os.environ.get("ANAMNESIS_PORT", "18789"))}
-PORTS.update(proxy=PORTS["gateway"] + 1, runner=PORTS["gateway"] + 2)
+PORTS.update(proxy=PORTS["gateway"] + 1, runner=PORTS["gateway"] + 2, egress=PORTS["gateway"] + 3)
 # Tools every agent gets (M2): its home folder (file tools, confined to it), the web, a browser.
 CORE_TOOLS = ["read", "write", "edit", "apply_patch", "web_fetch", "web_search", "browser", "nothing_to_do",
               # M3: memory recall (muse-memory)
@@ -41,14 +43,53 @@ CORE_TOOLS = ["read", "write", "edit", "apply_patch", "web_fetch", "web_search",
               "cron_list", "cron_view", "cron_add", "cron_update", "cron_remove", "proactivity_read", "proactivity_select"]
 # Background workers (NAME-worker) get a fresh session per job and a smaller set.
 WORKER_TOOLS = ["read", "write", "edit", "web_fetch", "web_search", "browser", "memory_search", "memory_get", "job_finish"]
+# M5: a shell, only when commands run in the sandbox container.
+SANDBOX_TOOLS = ["exec", "process"]
+
+
+def sandbox_available(explain=False):
+    """True when agents' commands can run in OpenClaw's Docker sandbox.
+
+    Needs a Docker daemon. When the platform itself runs in a container (a Codespace), that
+    daemon must also be able to see this container, because OpenClaw maps the agents'
+    folders to the host paths behind it: that works with docker-outside-of-docker and not
+    with docker-in-docker, whose daemon is a separate world. Without it, the sandbox is off
+    and agents get no shell, rather than every turn failing."""
+    why = None
+    if os.environ.get("ANAMNESIS_SANDBOX", "auto") == "off":
+        why = "turned off (ANAMNESIS_SANDBOX=off)"
+    elif not shutil.which("docker") or subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
+        why = "no Docker daemon"
+    elif in_container() and not docker_sees_self():
+        why = ("this container runs its own Docker (docker-in-docker), which can't see the folders behind it; "
+               "use the docker-outside-of-docker devcontainer feature")
+    if explain:
+        return why
+    return why is None
+
+
+def in_container():
+    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        return True
+    return bool(re.search(r"/containers/[0-9a-f]{64}/(hosts|hostname|resolv\.conf)", Path("/proc/self/mountinfo").read_text()))
+
+
+def docker_sees_self():
+    """Same identity check OpenClaw makes before mapping sandbox mounts."""
+    ids = re.findall(r"/containers/([0-9a-f]{64})/(?:hosts|hostname|resolv\.conf)", Path("/proc/self/mountinfo").read_text())
+    for cid in dict.fromkeys(ids + [os.uname().nodename]):
+        r = subprocess.run(["docker", "inspect", "--type", "container", "--format", "{{.Id}}", cid], capture_output=True, text=True)
+        if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{64}", r.stdout.strip()):
+            return True
+    return False
+
+
 MODEL = {"provider": "anamnesis", "id": "meta-models/Muse-Spark-Open-816B-A42B", "label": "Muse Spark Open",
          "upstream": "https://api.together.xyz/v1", "key_env": "TOGETHER_API_KEY"}
 INJECTED = ["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md", "MEMORY.md",
             "memory/people/INDEX.md", "memory/groups/INDEX.md", "dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md"]
 # Parts of a Muse home folder that belong to Meta's platform, not to the agent.
 SKIP_FROM_MUSE = {"docs", "config", ".cache", ".npm", ".local", "node_modules", "skills", ".hatch"}
-
-
 def die(msg):
     print(f"anamnesis: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -89,6 +130,15 @@ def platform_secrets():
     return out
 
 
+def gateway_env():
+    """The gateway's own web calls (web_fetch, web_search) leave through the egress gateway."""
+    env = platform_env()
+    proxy = f"http://gateway@127.0.0.1:{PORTS['egress']}"
+    env.update({"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "https_proxy": proxy, "http_proxy": proxy,
+                "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1"})
+    return env
+
+
 def platform_env():
     env = dict(os.environ)
     env.update(platform_secrets())
@@ -122,18 +172,25 @@ def write_config():
     """One gateway config for every agent. Rewritten on new/import/up; agent edits hot-apply."""
     names = all_agents()
     plugins = [str(ROOT / "plugins" / "muse-context"), str(ROOT / "plugins" / "muse-runner"), str(ROOT / "plugins" / "muse-memory"),
-               str(ROOT / "plugins" / "muse-scheduler"),
+               str(ROOT / "plugins" / "muse-scheduler"), str(ROOT / "plugins" / "muse-guard"),
                str(NODE_MODULES / "@openclaw" / "duckduckgo-plugin")]
+    sandbox = sandbox_available()
+    shell = SANDBOX_TOOLS if sandbox else []
     entries = {}
     for n in names:
         home, display = str(AGENTS / n / "home"), load(AGENTS / n)["display_name"]
-        entries[n] = {"workspace": home, "name": display, "tools": {"allow": CORE_TOOLS}}
-        entries[f"{n}-worker"] = {"workspace": home, "name": f"{display} (worker)", "tools": {"allow": WORKER_TOOLS}}
+        entries[n] = {"workspace": home, "name": display, "tools": {"allow": CORE_TOOLS + shell}}
+        entries[f"{n}-worker"] = {"workspace": home, "name": f"{display} (worker)", "tools": {"allow": WORKER_TOOLS + shell}}
     cfg = {
         "agents": {"defaults": {
             "model": {"primary": f"{MODEL['provider']}/{MODEL['id']}"},
             "workspace": str(PLATFORM / "unused-workspace"),
             "contextInjection": "never",
+            # M5: commands run in a container per agent: no network, read-only root, no
+            # capabilities, Muse's cell size, the home folder mounted read-write, no secrets.
+            # gVisor applies when the Docker daemon's default runtime is runsc.
+            **({"sandbox": {"mode": "all", "backend": "docker", "scope": "agent", "workspaceAccess": "rw",
+                            "docker": {"memory": "6g", "cpus": 1.5, "network": "none"}}} if sandbox else {}),
         }, "ownership": "explicit", "entries": entries},
         "models": {"mode": "merge", "providers": {MODEL["provider"]: {
             "baseUrl": f"http://127.0.0.1:{PORTS['proxy']}/v1",
@@ -145,17 +202,24 @@ def write_config():
                         "cost": {"input": 1.25, "output": 4.25, "cacheRead": 0.15, "cacheWrite": 0}}],
         }}},
         "tools": {
-            "allow": sorted(set(CORE_TOOLS) | set(WORKER_TOOLS)),
+            "allow": sorted(set(CORE_TOOLS) | set(WORKER_TOOLS) | set(shell)),
+            # The sandbox only decides where commands run; the per-agent lists decide which
+            # tools exist. Without this, sandboxed turns fall back to OpenClaw's narrower set.
+            **({"sandbox": {"tools": {"allow": sorted(set(CORE_TOOLS) | set(WORKER_TOOLS) | set(shell))}}} if sandbox else {}),
             # File tools reach only the agent's own home folder, which holds files/.
             "fs": {"workspaceOnly": True},
-            "web": {"search": {"provider": "duckduckgo"}},
+            # web_fetch goes through the egress gateway, which blocks private addresses and
+            # logs every host, so it may let the proxy resolve DNS.
+            "web": {"search": {"provider": "duckduckgo"}, "fetch": {"useTrustedEnvProxy": True}},
             # The core set is small, so send every schema directly (Muse's core namespace is
             # always loaded too). Namespaces with Tool Search come back as the set grows.
             "toolSearch": False,
         },
         # Headless Chromium, agent-only profile. An explicit (empty) policy blocks private
         # addresses, so the browser can't reach the gateway or the model proxy on loopback.
-        "browser": {"enabled": True, "headless": True, "noSandbox": True, "ssrfPolicy": {}},
+        "browser": {"enabled": True, "headless": True, "noSandbox": True, "ssrfPolicy": {},
+                    # Every page load goes out through the egress gateway, which logs it.
+                    "extraArgs": [f"--proxy-server=http://127.0.0.1:{PORTS['egress']}", "--proxy-bypass-list=<-loopback>"]},
         "gateway": {"mode": "local", "port": PORTS["gateway"],
                     "auth": {"mode": "token", "token": {"source": "env", "provider": "default", "id": "ANAMNESIS_GATEWAY_TOKEN"}}},
         "plugins": {
@@ -166,6 +230,7 @@ def write_config():
                 "muse-runner": {"enabled": True, "hooks": {"allowPromptModification": True, "allowConversationAccess": True}},
                 "muse-memory": {"enabled": True, "hooks": {"allowConversationAccess": True}},
                 "muse-scheduler": {"enabled": True},
+                "muse-guard": {"enabled": True, "hooks": {"allowConversationAccess": True}},
                 # OpenClaw's own memory plugin would add a second, different memory_search.
                 "memory-core": {"enabled": False},
                 "browser": {"enabled": True},
@@ -395,6 +460,7 @@ def after_create():
     write_config()
     if platform_running():
         print("The platform is running; delivering the briefing...", flush=True)
+        wait_started()
         deliver_pending()
     else:
         print("Start it with: anamnesis up")
@@ -413,18 +479,77 @@ def wait_for_route(timeout=300):
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 return True
+            if e.code == 404 and plugin_load_problems():
+                return False  # gateway is up, but our plugin was refused
         except (urllib.error.URLError, OSError):
             pass
         time.sleep(1)
     return False
 
 
+def fix_permissions():
+    """OpenClaw refuses plugins, and its own state folder, when they're writable by group or
+    others. Codespaces creates files that way (umask 000), so clear those bits on our
+    plugins, the installed OpenClaw packages and the platform folder before every start."""
+    for root in (ROOT / "plugins", NODE_MODULES / "@openclaw", NODE_MODULES / "openclaw", PLATFORM):
+        if root.exists():
+            subprocess.run(["chmod", "-R", "go-w", str(root)], capture_output=True)
+
+
+def plugin_load_problems():
+    log = PLATFORM / "logs" / "gateway.log"
+    if not log.exists():
+        return []
+    lines = [l for l in log.read_text(errors="replace").splitlines()[-3000:] if "blocked plugin candidate" in l or "failed during load" in l or "plugin load failed" in l.lower()]
+    return lines[-5:]
+
+
+def wait_started(timeout=600):
+    """Wait for OpenClaw's documented readiness endpoint (/startupz) to report "started":
+    the HTTP listener answers well before each agent's database has been inspected and
+    admitted, and an agent turn before that fails (AgentDatabaseAdmissionError). Slow
+    machines, such as a Codespace, can take minutes on the first start."""
+    end, said = time.time() + timeout, None
+    while time.time() < end:
+        try:
+            if urllib.request.urlopen(f"http://127.0.0.1:{PORTS['gateway']}/startupz", timeout=5).status == 200:
+                return True
+        except urllib.error.HTTPError as e:
+            try:
+                reason = json.loads(e.read()).get("pendingReason") or "starting"
+            except ValueError:
+                reason = "starting"
+            if reason != said:
+                print(f"  waiting for the gateway to finish starting ({reason})...", flush=True)
+                said = reason
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(1)
+    return False
+
+
+TRANSIENT = ("AgentDatabaseAdmissionError", "has not completed startup", "no agent ", "startup-sidecars",
+             "Connection refused", "timed out", "503")
+
+
+def post_event_retry(name, text, source, reply, budget=300):
+    """post_event, retried while the gateway is still bringing an agent up."""
+    end = time.time() + budget
+    while True:
+        out = post_event(name, text, source, reply)
+        err = out.get("error", "")
+        if not err or not any(t in err for t in TRANSIENT) or time.time() > end:
+            return out
+        time.sleep(3)
+
+
 def spawn(name, argv, env, cwd=None):
     if pid_alive(PLATFORM / f"{name}.pid"):
         return False
     logs = PLATFORM / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
     p = subprocess.Popen(argv, env=env, cwd=cwd, stdout=open(logs / f"{name}.log", "a"), stderr=subprocess.STDOUT,
-                         start_new_session=True)
+                         start_new_session=True, preexec_fn=lambda: os.umask(0o022))
     (PLATFORM / f"{name}.pid").write_text(str(p.pid))
     return True
 
@@ -439,17 +564,33 @@ def cmd_up(a):
     if upstream == MODEL["upstream"] and not env.get(MODEL["key_env"]):
         die(f"set {MODEL['key_env']} first (e.g. read -s {MODEL['key_env']} && export {MODEL['key_env']})")
     write_config()
+    fix_permissions()
     spawn("proxy", [sys.executable, str(ROOT / "services" / "llm-proxy" / "proxy.py"), "--port", str(PORTS["proxy"]),
                     "--upstream", upstream, "--key-env", MODEL["key_env"], "--log", str(PLATFORM / "logs" / "usage.jsonl")], env)
-    started = spawn("gateway", ["node", str(OPENCLAW), "gateway", "run", "--port", str(PORTS["gateway"])], env, cwd=PLATFORM)
+    vault = PLATFORM / "vault.json"
+    if not vault.exists():
+        vault.write_text('{"services": {}}\n')
+        os.chmod(vault, 0o600)
+    spawn("egress", [sys.executable, str(ROOT / "services" / "egress" / "egress.py"), "--port", str(PORTS["egress"]),
+                     "--audit", str(PLATFORM / "audit.db"), "--vault", str(vault)], env)
+    why = sandbox_available(explain=True)
+    if why is None:
+        subprocess.run(["bash", str(ROOT / "services" / "sandbox" / "ensure-image.sh")], check=False)
+    elif why != "turned off (ANAMNESIS_SANDBOX=off)":
+        print(f"Sandbox off: {why}. Agents run without a shell.")
+    started = spawn("gateway", ["node", str(OPENCLAW), "gateway", "run", "--port", str(PORTS["gateway"])], gateway_env(), cwd=PLATFORM)
     runner = ROOT / "services" / "runner" / "runner.py"
     if runner.exists():
         spawn("runner", [sys.executable, str(runner), "--port", str(PORTS["runner"])], env)
     print(("Starting" if started else "Checking") + f" the platform on port {PORTS['gateway']}...", flush=True)
     if not wait_for_route():
+        problems = plugin_load_problems()
+        if problems:
+            die("the gateway is up but didn't load the Anamnesis plugins:\n  " + "\n  ".join(problems)
+                + "\nRun `anamnesis down`, then `anamnesis up` again (it fixes file permissions on start).")
         die("gateway didn't come up; see `anamnesis logs gateway`")
-    if started:
-        time.sleep(5)  # plugin runtime finishes starting after the route answers
+    if not wait_started():
+        die("the gateway answered but never finished starting; see `anamnesis logs gateway`")
     for _ in range(50):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{PORTS['runner']}/health", timeout=2)
@@ -469,11 +610,9 @@ def deliver_pending(only=None):
         for p in sorted((d / "pending").glob("*.json")):
             ev = json.loads(p.read_text())
             print(f"Delivering {ev['source']} to {name}...", flush=True)
-            for _ in range(30):  # a just-created agent is live once the gateway hot-applies the config
-                out = post_event(name, ev["text"], ev["source"], ev.get("reply", "required"))
-                if not out.get("error", "").startswith("no agent"):
-                    break
-                time.sleep(2)
+            # A just-created agent is live once the gateway hot-applies the config and admits
+            # its database; retry until then.
+            out = post_event_retry(name, ev["text"], ev["source"], ev.get("reply", "required"))
             if "error" in out:
                 print(f"  failed: {out['error'][:300]} (left in pending/; retry with `anamnesis up`)")
                 break
@@ -496,7 +635,7 @@ def post_event(name, text, source, reply):
 
 
 def cmd_down(a):
-    for name in ("runner", "gateway", "proxy"):
+    for name in ("runner", "gateway", "proxy", "egress"):
         pid = pid_alive(PLATFORM / f"{name}.pid")
         if pid:
             try:
@@ -504,6 +643,7 @@ def cmd_down(a):
             except ProcessLookupError:
                 pass
         (PLATFORM / f"{name}.pid").unlink(missing_ok=True)
+    remove_sandboxes()
     stamp = dt.datetime.now().isoformat(timespec="minutes")
     changed = [n for n in all_agents() if commit_home(AGENTS / n / "home", f"session end: {stamp}")]
     print("Stopped the platform" + (f"; committed home changes for {', '.join(changed)}" if changed else ""))
@@ -514,8 +654,10 @@ def cmd_status(a):
     if not names:
         print("No agents yet. Create one with: anamnesis new NAME")
         return
-    parts = {n: bool(pid_alive(PLATFORM / f"{n}.pid")) for n in ("gateway", "proxy", "runner")}
+    parts = {n: bool(pid_alive(PLATFORM / f"{n}.pid")) for n in ("gateway", "proxy", "runner", "egress")}
     print("Platform: " + ", ".join(f"{k} {'up' if v else 'down'}" for k, v in parts.items()) + f" (port {PORTS['gateway']})")
+    why = sandbox_available(explain=True)
+    print("Sandbox: " + ("Docker" + (" with gVisor" if gvisor() else " (runc; gVisor not configured)") if not why else f"off ({why}); agents have no shell"))
     for n in names:
         meta = load(AGENTS / n)
         pending = len(list((AGENTS / n / "pending").glob("*.json")))
@@ -524,7 +666,7 @@ def cmd_status(a):
 
 def cmd_event(a):
     agent_dir(a.name)
-    print(json.dumps(post_event(a.name, a.text, a.source, a.reply), indent=2))
+    print(json.dumps(post_event_retry(a.name, a.text, a.source, a.reply), indent=2))
 
 
 def cmd_logs(a):
@@ -590,11 +732,217 @@ def cmd_run(a):
     print(json.dumps(out["ran"], indent=2))
 
 
+def remove_sandboxes():
+    """Stop this platform's sandbox containers: they mount agents' home folders, and a
+    container left running would keep a stale mount if a folder is moved or recreated."""
+    if not shutil.which("docker"):
+        return
+    ids = subprocess.run(["docker", "ps", "-aq", "--filter", "name=openclaw-sbx-"], capture_output=True, text=True).stdout.split()
+    for cid in ids:
+        binds = subprocess.run(["docker", "inspect", cid, "--format", "{{json .HostConfig.Binds}}"], capture_output=True, text=True).stdout
+        if str(AGENTS) in binds:
+            subprocess.run(["docker", "rm", "-f", cid], capture_output=True)
+
+
+def gvisor():
+    out = subprocess.run(["docker", "info", "--format", "{{.DefaultRuntime}}"], capture_output=True, text=True)
+    return out.stdout.strip() == "runsc"
+
+
+# ---------------------------------------------------------------- secrets (egress vault)
+
+def cmd_secret(a):
+    vault = PLATFORM / "vault.json"
+    PLATFORM.mkdir(parents=True, exist_ok=True)
+    data = json.loads(vault.read_text()) if vault.exists() else {"services": {}}
+    if a.op == "list":
+        for n, s in sorted(data["services"].items()):
+            print(f"{n:16} {s['base']:40} header {s.get('header', 'Authorization'):14} surrogate {s['surrogate']}")
+        if not data["services"]:
+            print("No services in the vault.")
+        return
+    if a.op == "remove":
+        data["services"].pop(a.name, None)
+    else:
+        if not a.base:
+            die("--base is required")
+        import getpass
+        value = sys.stdin.readline().rstrip("\n") if not sys.stdin.isatty() else getpass.getpass(f"Credential for {a.name} (sent as the {a.header} header): ")
+        if not value:
+            die("no credential given")
+        import uuid
+        data["services"][a.name] = {"base": a.base, "header": a.header, "value": value, "surrogate": f"cred:{uuid.uuid4()}",
+                                    "hosts": [urllib.parse.urlparse(a.base).hostname]}
+    vault.write_text(json.dumps(data, indent=2) + "\n")
+    os.chmod(vault, 0o600)
+    if a.op == "add":
+        s = data["services"][a.name]
+        print(f"Added {a.name}. Give clients this base URL and surrogate (never the real credential):")
+        print(f"  base:      http://127.0.0.1:{PORTS['egress']}/svc/{a.name}")
+        print(f"  surrogate: {s['surrogate']}  (as the x-anamnesis-cred header)")
+    else:
+        print(f"Removed {a.name}")
+
+
+# ---------------------------------------------------------------- backup and restore
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def cmd_backup(a):
+    """One archive with everything needed to bring the platform back: per agent a git bundle
+    of the home folder, its shared files, a consistent copy of its store, and its metadata;
+    plus a consistent copy of OpenClaw's state (transcripts and sessions). Encrypted with
+    openssl when ANAMNESIS_BACKUP_KEY is set."""
+    import sqlite3, tarfile
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = Path(a.out or (ROOT / "backups")).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / f"anamnesis-{stamp}"
+        manifest = {"created": stamp, "openclaw": OPENCLAW_VERSION(), "agents": {}, "files": {}}
+        for n in all_agents():
+            d, dest = AGENTS / n, root / "agents" / n
+            dest.mkdir(parents=True)
+            commit_home(d / "home", f"backup: {stamp}")
+            git(d / "home", "bundle", "create", str(dest / "home.bundle"), "--all")
+            if (d / "home" / "files").exists():
+                with tarfile.open(dest / "files.tar.gz", "w:gz") as t:
+                    t.add(d / "home" / "files", arcname="files")
+            if (d / "anamnesis.db").exists():
+                src, dst = sqlite3.connect(d / "anamnesis.db"), sqlite3.connect(dest / "anamnesis.db")
+                src.backup(dst)
+                dst.close(); src.close()
+            shutil.copy2(d / "agent.json", dest / "agent.json")
+            for sub in ("archive", "pending"):
+                if (d / sub).exists():
+                    shutil.copytree(d / sub, dest / sub)
+            manifest["agents"][n] = load(d)["display_name"]
+        plat = root / "platform"
+        plat.mkdir()
+        for f in ("secrets.env", "vault.json", "audit.db"):
+            if (PLATFORM / f).exists():
+                shutil.copy2(PLATFORM / f, plat / f)
+        copy_state(PLATFORM / "state", plat / "state")
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                manifest["files"][str(p.relative_to(root))] = sha256_file(p)
+        (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        archive = out_dir / f"anamnesis-{stamp}.tar.gz"
+        with tarfile.open(archive, "w:gz") as t:
+            t.add(root, arcname=root.name)
+    key = os.environ.get("ANAMNESIS_BACKUP_KEY")
+    if key:
+        enc = archive.with_suffix(".gz.enc")
+        subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-in", str(archive), "-out", str(enc), "-pass", "env:ANAMNESIS_BACKUP_KEY"], check=True)
+        archive.unlink()
+        archive = enc
+    os.chmod(archive, 0o600)
+    print(f"Backup: {archive} ({len(manifest['agents'])} agent(s){', encrypted' if key else ''})")
+    if not key:
+        print("note: set ANAMNESIS_BACKUP_KEY to encrypt backups; this one holds secrets and memory in plain form")
+
+
+def copy_state(src, dst):
+    """A consistent copy of OpenClaw's state folder (transcripts, sessions) while it runs:
+    SQLite databases through SQLite's backup API, which includes what is still in the WAL;
+    other files as they are. Skips scratch space and the .seal caches, which OpenClaw
+    rebuilds. (OpenClaw's own `backup create` refuses to run when an ancestor folder is
+    group- or world-writable, which a Codespace's /workspaces can be.)"""
+    import sqlite3
+    if not src.exists():
+        return
+    for f in sorted(src.rglob("*")):
+        rel = f.relative_to(src)
+        if not f.is_file() or rel.parts[0] == "tmp" or f.name.endswith(("-wal", "-shm", ".seal", ".lock")):
+            continue
+        out = dst / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if f.suffix in (".sqlite", ".db"):
+            a, b = sqlite3.connect(f"file:{f}?mode=ro", uri=True), sqlite3.connect(out)
+            a.backup(b)
+            b.close(); a.close()
+        else:
+            shutil.copy2(f, out)
+        os.chmod(out, f.stat().st_mode & 0o777)
+    # Folder modes matter too: OpenClaw refuses a credential folder others can read.
+    for d in [src, *sorted(q for q in src.rglob("*") if q.is_dir())]:
+        target = dst / d.relative_to(src)
+        if target.is_dir():
+            os.chmod(target, d.stat().st_mode & 0o777)
+
+
+def OPENCLAW_VERSION():
+    try:
+        return json.loads((NODE_MODULES / "openclaw" / "package.json").read_text())["version"]
+    except OSError:
+        return None
+
+
+def cmd_restore(a):
+    """Restore a backup into an empty agents folder (ANAMNESIS_AGENTS), verifying hashes."""
+    import tarfile
+    src = Path(a.archive).resolve()
+    if any(AGENTS.glob("*/agent.json")):
+        die(f"{AGENTS} already has agents; restore into an empty folder (set ANAMNESIS_AGENTS)")
+    with tempfile.TemporaryDirectory() as tmp:
+        tar_path = src
+        if src.suffix == ".enc":
+            tar_path = Path(tmp) / "backup.tar.gz"
+            subprocess.run(["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-in", str(src), "-out", str(tar_path),
+                            "-pass", "env:ANAMNESIS_BACKUP_KEY"], check=True)
+        with tarfile.open(tar_path) as t:
+            t.extractall(tmp, filter="data")
+            # The "data" filter drops folder modes; private folders (OpenClaw's credentials)
+            # must come back private.
+            for m in t.getmembers():
+                if m.isdir():
+                    os.chmod(Path(tmp) / m.name, m.mode & 0o755)
+        root = next(Path(tmp).glob("anamnesis-*/"))
+        manifest = json.loads((root / "manifest.json").read_text())
+        bad = [f for f, h in manifest["files"].items() if sha256_file(root / f) != h]
+        if bad:
+            die(f"backup is damaged: {len(bad)} file(s) don't match the manifest, e.g. {bad[0]}")
+        AGENTS.mkdir(parents=True, exist_ok=True)
+        for n in manifest["agents"]:
+            s, d = root / "agents" / n, AGENTS / n
+            d.mkdir(parents=True)
+            subprocess.run(["git", "clone", "-q", str(s / "home.bundle"), str(d / "home")], check=True)
+            git(d / "home", "remote", "remove", "origin", check=False)
+            if (s / "files.tar.gz").exists():
+                with tarfile.open(s / "files.tar.gz") as t:
+                    t.extractall(d / "home", filter="data")
+            for f in ("anamnesis.db", "agent.json"):
+                if (s / f).exists():
+                    shutil.copy2(s / f, d / f)
+            for sub in ("archive", "pending"):
+                if (s / sub).exists():
+                    shutil.copytree(s / sub, d / sub)
+                else:
+                    (d / sub).mkdir()
+        PLATFORM.mkdir(parents=True, exist_ok=True)
+        for f in ("secrets.env", "vault.json", "audit.db"):
+            if (root / "platform" / f).exists():
+                shutil.copy2(root / "platform" / f, PLATFORM / f)
+                if f != "audit.db":
+                    os.chmod(PLATFORM / f, 0o600)
+        if (root / "platform" / "state").exists() and not (PLATFORM / "state").exists():
+            shutil.copytree(root / "platform" / "state", PLATFORM / "state")
+    write_config()
+    print(f"Restored {len(manifest['agents'])} agent(s) from {src.name} into {AGENTS}. Start with: anamnesis up")
+
+
 def cmd_openclaw(a):
     os.execvpe("node", ["node", str(OPENCLAW), *a.args], platform_env())
 
 
 def main():
+    os.umask(0o022)  # Codespaces shells run with umask 000; OpenClaw rejects group/world-writable state
     ap = argparse.ArgumentParser(prog="anamnesis", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("new"); p.add_argument("name"); p.add_argument("--display-name"); p.add_argument("--person")
@@ -614,6 +962,10 @@ def main():
     p = sub.add_parser("propose", help="queue a proactivity candidate (testing)"); p.add_argument("name"); p.add_argument("title")
     p.add_argument("--detail"); p.add_argument("--priority", default="regular", choices=["regular", "high"]); p.add_argument("--until")
     p.set_defaults(fn=cmd_propose)
+    p = sub.add_parser("secret", help="manage credentials held by the egress gateway"); p.add_argument("op", choices=["add", "list", "remove"])
+    p.add_argument("name", nargs="?"); p.add_argument("--base"); p.add_argument("--header", default="Authorization"); p.set_defaults(fn=cmd_secret)
+    p = sub.add_parser("backup", help="back up every agent and the platform"); p.add_argument("--out"); p.set_defaults(fn=cmd_backup)
+    p = sub.add_parser("restore", help="restore a backup into an empty agents folder"); p.add_argument("archive"); p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("run", help="run one objective now"); p.add_argument("name")
     p.add_argument("objective", choices=["memory_upkeep", "relationships", "dreaming"]); p.set_defaults(fn=cmd_run)
     a = ap.parse_args()
