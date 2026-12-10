@@ -156,6 +156,11 @@ def sync_jobs(agent, now):
                  f"invalid:{rel}", rel, sha, str(e))
             seen.add(f"invalid:{rel}")
             continue
+        if j["id"] == "heartbeat":  # the platform's own job; a file can't take its place
+            st.x("INSERT OR REPLACE INTO jobs (id, path, sha, schedule, error, enabled) VALUES (?, ?, ?, '{}', ?, 0)",
+                 f"invalid:{rel}", rel, sha, "id 'heartbeat' belongs to the platform")
+            seen.add(f"invalid:{rel}")
+            continue
         seen.add(j["id"])
         row = st.one("SELECT * FROM jobs WHERE id = ?", j["id"])
         if row and row["sha"] == sha:
@@ -185,7 +190,8 @@ def heartbeat_checklist(home):
     p = home / "HEARTBEAT.md"
     if not p.exists():
         return ""
-    lines = [l for l in p.read_text().split("\n") if l.strip() and not l.lstrip().startswith(("#", "<!--"))]
+    text = re.sub(r"<!--.*?-->", "", p.read_text(), flags=re.S)  # comments explain; they aren't items
+    lines = [l for l in text.split("\n") if l.strip() and not l.lstrip().startswith("#")]
     return "\n".join(lines).strip()
 
 

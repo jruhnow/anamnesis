@@ -21,6 +21,10 @@ export const INJECTED = ["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USE
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const INSTRUCTIONS = fs.readFileSync(path.join(HERE, "standing-instructions.md"), "utf8").trimEnd();
 const WORKER = fs.readFileSync(path.join(HERE, "worker-preamble.md"), "utf8").trimEnd();
+// Which version of the platform's own text a snapshot was built from. When an upgrade
+// changes it, existing sessions rebuild their prompt once (one prompt-cache miss) instead
+// of keeping the old rules until the next compaction.
+const PLATFORM_TEXT = crypto.createHash("sha256").update(INSTRUCTIONS + "\0" + WORKER).digest("hex").slice(0, 16);
 
 export function signEvent(body, secret = process.env.ANAMNESIS_EVENT_SECRET || "") {
   const sig = crypto.createHmac("sha256", secret).update(body, "utf8").digest("hex");
@@ -89,7 +93,7 @@ export default definePluginEntry({
           : "You are a personal agent. Your purpose is to make your person's life better.";
       const runtime = `Runtime: host=anamnesis | agent=${meta.name || agentId || "main"} | session=${worker ? "worker" : "main"} | model=${cfg.modelLabel || "muse-spark-open"} | os=linux | timezone=${meta.timezone || "UTC"} | depth=${worker ? 1 : 0} | max_depth=2`;
       const prompt = [identity, worker ? WORKER : INSTRUCTIONS, standingContext(files), runtime].join("\n\n");
-      return { prompt, seen: files, builtAt: new Date().toISOString() };
+      return { prompt, seen: files, builtAt: new Date().toISOString(), platformText: PLATFORM_TEXT };
     }
 
     api.on("before_prompt_build", (event, hctx) => {
@@ -98,6 +102,10 @@ export default definePluginEntry({
       if (!ws) return {};
       const file = snapFile(key);
       let snap = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+      if (snap && snap.platformText !== PLATFORM_TEXT) {
+        log({ op: "rebuild_platform_text_changed", key, from: snap.platformText || null, to: PLATFORM_TEXT });
+        snap = null;
+      }
       if (!snap) {
         snap = build(ws, hctx && hctx.agentId);
         fs.writeFileSync(file, JSON.stringify(snap));
