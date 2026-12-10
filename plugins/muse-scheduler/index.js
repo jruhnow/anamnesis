@@ -5,6 +5,8 @@
 // cron_list earlier in the session, to avoid duplicates. proactivity_read and
 // proactivity_select: every item in an edition gets send or skip, with a reason, before any
 // visible output.
+// The heartbeat is the platform's job: cron_list and cron_view show it (checklist size,
+// last runs, why a run was skipped); cron_add, cron_update and cron_remove refuse it.
 // Worker sessions: job_finish records the run's signal (nothing_to_report | notify | failed).
 import fs from "node:fs";
 import path from "node:path";
@@ -99,6 +101,36 @@ function archive(ws, file) {
   return path.relative(ws, dest);
 }
 
+// ---------------------------------------------------------------- the heartbeat
+// A platform job, as on Muse: listed and viewable, but the agent can't change its schedule
+// or remove it. What it does is the checklist in HEARTBEAT.md, which the agent owns.
+
+const HEARTBEAT = "heartbeat";
+const HEARTBEAT_REFUSAL = "The heartbeat is the platform's job: it runs every 30 minutes and can't be changed or removed. " +
+  "To change what it does, edit the checklist in HEARTBEAT.md. For another rhythm, add your own job with cron_add.";
+
+export function checklistItems(ws) {
+  const p = path.join(ws, "HEARTBEAT.md");
+  if (!fs.existsSync(p)) return [];
+  return fs.readFileSync(p, "utf8").replace(/<!--[\s\S]*?-->/g, "").split("\n")
+    .map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+}
+
+function heartbeatStatus(ws, db, limit) {
+  const items = checklistItems(ws);
+  const row = db.prepare("SELECT next_run FROM jobs WHERE id = ?").get(HEARTBEAT);
+  const runs = db.prepare("SELECT scheduled_for, status, signal, reason FROM job_runs WHERE job_id = ? ORDER BY id DESC LIMIT ?").all(HEARTBEAT, limit);
+  const summary = db.prepare("SELECT count(*) AS n, sum(status = 'skipped') AS skipped FROM job_runs WHERE job_id = ?").get(HEARTBEAT);
+  return {
+    id: HEARTBEAT, title: "Heartbeat", owner: "platform", can_change: false, enabled: true, mode: "heartbeat",
+    schedule: { kind: "interval", every: "30m" }, path: "HEARTBEAT.md",
+    checklist_items: items.length,
+    state: items.length ? "active: runs the checklist each time" : "idle: the checklist is empty, so each run is skipped at no cost",
+    next_run: row ? row.next_run : null, runs: summary.n, skipped: summary.skipped || 0,
+    recent_runs: runs,
+  };
+}
+
 // ---------------------------------------------------------------- proactivity
 
 function prefs(ws) {
@@ -139,19 +171,31 @@ export default definePluginEntry({
       timezone: Type.Optional(Type.String()),
     });
 
-    tool("cron_list", "List your scheduled jobs. Call this before cron_add, so you don't create a duplicate.",
+    tool("cron_list", "List your background schedule: the platform's heartbeat (its checklist, last run and why it was skipped) and your own jobs. Call this before cron_add, so you don't create a duplicate.",
       Type.Object({}), (ws, _p, ctx) => {
         listed.add(ctx.sessionKey || "?");
         const jobs = jobFiles(ws).map((f) => {
           try { const j = parseJob(fs.readFileSync(f, "utf8")); return { id: j.id, title: j.title, enabled: j.enabled !== false, mode: j.mode || "task", schedule: j.schedule, path: path.relative(ws, f) }; }
           catch (e) { return { path: path.relative(ws, f), error: String(e.message) }; }
         });
-        const runs = store(ws).prepare("SELECT job_id, max(finished) AS last, count(*) AS n FROM job_runs GROUP BY job_id").all();
+        const db = store(ws);
+        const runs = db.prepare("SELECT job_id, max(finished) AS last, count(*) AS n FROM job_runs GROUP BY job_id").all();
         const by = Object.fromEntries(runs.map((r) => [r.job_id, r]));
-        return { jobs: jobs.map((j) => ({ ...j, last_run: by[j.id] && by[j.id].last, runs: by[j.id] ? by[j.id].n : 0 })) };
+        const last = db.prepare("SELECT status, signal, reason FROM job_runs WHERE job_id = ? ORDER BY id DESC LIMIT 1");
+        const hb = heartbeatStatus(ws, db, 1);
+        const { recent_runs, ...heartbeat } = hb;
+        return {
+          heartbeat: { ...heartbeat, last_run: recent_runs[0] || null },
+          jobs: jobs.map((j) => ({ ...j, last_run: by[j.id] && by[j.id].last, runs: by[j.id] ? by[j.id].n : 0, last_result: (j.id && last.get(j.id)) || null })),
+        };
       });
 
-    tool("cron_view", "Show one job's file and its recent runs.", Type.Object({ id: Type.String() }), (ws, p) => {
+    tool("cron_view", "Show one job's file and its recent runs, including why a run was skipped. Use id \"heartbeat\" for the heartbeat.", Type.Object({ id: Type.String() }), (ws, p) => {
+      if (p.id === HEARTBEAT) {
+        const hb = heartbeatStatus(ws, store(ws), 10);
+        const file = path.join(ws, "HEARTBEAT.md");
+        return { ...hb, file: fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "" };
+      }
       const found = findJob(ws, p.id);
       if (!found) return { error: `no job ${p.id}` };
       const runs = store(ws).prepare("SELECT scheduled_for, status, signal, substr(report, 1, 300) AS report, reason FROM job_runs WHERE job_id = ? ORDER BY id DESC LIMIT 5").all(p.id);
@@ -165,6 +209,7 @@ export default definePluginEntry({
       (ws, p, ctx) => {
         if (!listed.has(ctx.sessionKey || "?")) return { error: "Call cron_list first, then add the job if it isn't there already." };
         if (!ID_RE.test(p.id)) return { error: "id must be lowercase letters, digits and hyphens" };
+        if (p.id === HEARTBEAT) return { error: HEARTBEAT_REFUSAL };
         if (findJob(ws, p.id)) return { error: `a job ${p.id} already exists; use cron_update` };
         const bad = validSchedule(p.schedule);
         if (bad) return { error: bad };
@@ -179,6 +224,7 @@ export default definePluginEntry({
       Type.Object({ id: Type.String(), title: Type.Optional(Type.String()), schedule: Type.Optional(scheduleSchema),
         instructions: Type.Optional(Type.String()), enabled: Type.Optional(Type.Boolean()) }),
       (ws, p, ctx) => {
+        if (p.id === HEARTBEAT) return { error: HEARTBEAT_REFUSAL };
         const found = findJob(ws, p.id);
         if (!found) return { error: `no job ${p.id}` };
         const job = { ...found.job, ...Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined)) };
@@ -193,6 +239,7 @@ export default definePluginEntry({
       });
 
     tool("cron_remove", "Remove a job. Its file moves to _archive/.", Type.Object({ id: Type.String() }), (ws, p, ctx) => {
+      if (p.id === HEARTBEAT) return { error: HEARTBEAT_REFUSAL };
       const found = findJob(ws, p.id);
       if (!found) return { error: `no job ${p.id}` };
       const archived = archive(ws, found.file);

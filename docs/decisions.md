@@ -2,6 +2,29 @@
 
 Newest first. Earlier decisions (M0) are in anamnesis-experiments/docs/decisions.md.
 
+## 2026-12-10 · The heartbeat is the platform's job, and the agent knows it has one
+
+A new agent told to own its curiosity did nothing all day, then said it had no
+continuous loop. The heartbeat was running, but as a hidden job skipping an empty
+checklist, and nothing told the agent it existed or that it could schedule its own jobs.
+Mneme reports that on Muse the heartbeat is a system job it can see in `cron_list` but
+not change or remove, with an empty checklist on a fresh agent (its own account; the tool
+refusals weren't shown).
+
+- **Explained in the standing instructions**, not the starter files, so every agent,
+  including ones already running and migrated ones, gets it after a restart: the 30-minute
+  heartbeat runs HEARTBEAT.md and costs nothing while it's empty; the agent owns the
+  checklist; other rhythms are its own `cron_*` jobs at whatever rate fits; when the
+  person asks it to take initiative, that is when to set these up.
+- **Visible, not changeable.** `cron_list` and `cron_view` show the heartbeat as the
+  platform's job with its checklist size, next run, recent runs and skip reasons;
+  `cron_add`, `cron_update` and `cron_remove` refuse it, and a job file can't take its id.
+- **HEARTBEAT.md stays empty by default**, with a comment explaining it; comments don't
+  count as items. A pre-filled checklist would cost every agent about 48 model calls a day
+  whether or not anyone asked for initiative.
+- **Platform upgrades reach running sessions.** A session's frozen prompt records which
+  version of the platform's own text it was built from, and is rebuilt once when that
+  changes (one prompt-cache miss), instead of keeping the old rules until compaction.
 ## 2026-12-07 · Muse Spark Open from Together or Fireworks
 
 The platform takes whichever key is set (`TOGETHER_API_KEY`, `FIREWORKS_API_KEY`;
